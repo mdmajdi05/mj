@@ -195,7 +195,7 @@ export function NotificationBell() {
                     <span className="min-w-0 flex-1 text-left">
                       <span className="flex items-center gap-2">
                         <span className="truncate text-xs font-semibold">
-                          {eventLabel(notification.eventType)}
+                          {notification.displayText || eventLabel(notification.eventType)}
                         </span>
                         {!notification.readAt && <Badge tone="warn">New</Badge>}
                         <span className="muted ml-auto text-[10px]">

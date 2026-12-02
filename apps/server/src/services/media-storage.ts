@@ -28,8 +28,10 @@ export async function storeIncomingMedia(
   maxBytes: number,
   limitMessage: string
 ): Promise<{ storageKey: string; size: number }> {
+  // A Host setting of 0 means unlimited. Treat it as no app-level ceiling.
+  const ceiling = maxBytes > 0 ? maxBytes : Number.POSITIVE_INFINITY;
   const declaredSize = Number(request.headers['content-length']);
-  if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
+  if (Number.isFinite(declaredSize) && declaredSize > ceiling) {
     request.resume();
     throw new HttpError(413, limitMessage);
   }
@@ -48,7 +50,7 @@ export async function storeIncomingMedia(
     for await (const chunk of request) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += bytes.length;
-      if (size > maxBytes) {
+      if (size > ceiling) {
         exceedsLimit = true;
         continue;
       }

@@ -1,7 +1,7 @@
 import type { Server } from 'socket.io';
 import { prisma } from '../lib/prisma';
 import { sendGenericPush } from './push';
-import { isGlobalNotificationsEnabled } from './notificationSettings';
+import { getNotificationCopy, isGlobalNotificationsEnabled } from './notificationSettings';
 
 let ioRef: Server | null = null;
 
@@ -51,12 +51,18 @@ export async function notifyUser(input: NotifyInput) {
     }
   });
 
+  // Resolve the Host-written copy once and reuse it for every surface: the
+  // in-app list, the in-page browser notification and background Web Push.
+  const copy =
+    input.butterfly || input.push ? await getNotificationCopy(input.eventType) : null;
+
   const safe = {
     id: notification.id,
     eventType: notification.eventType,
     payload: notification.payload,
     createdAt: notification.createdAt,
-    readAt: notification.readAt
+    readAt: notification.readAt,
+    ...(copy ? { displayText: copy.body } : {})
   };
 
   ioRef?.to(`user:${input.userId}`).emit('notification:new', safe);
@@ -80,7 +86,8 @@ export async function notifyUser(input: NotifyInput) {
         ioRef?.to(`user:${input.userId}`).emit('notification:butterfly', {
           id: notification.id,
           eventType: notification.eventType,
-          createdAt: notification.createdAt
+          createdAt: notification.createdAt,
+          ...(copy ? { title: copy.title, body: copy.body, displayText: copy.body } : {})
         });
       }
     }
@@ -91,7 +98,7 @@ export async function notifyUser(input: NotifyInput) {
     // individually; no WhatsApp/Facebook-style push is sent when disabled.
     const adminPushAllowed = preference?.adminPushNotifications ?? true;
     if (adminPushAllowed) {
-      await sendGenericPush(input.userId, input.eventType).catch((error) =>
+      await sendGenericPush(input.userId, input.eventType, copy ?? undefined).catch((error) =>
         console.error('Push notification failed', error)
       );
     }

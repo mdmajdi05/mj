@@ -5,10 +5,10 @@ export const MEDIA_SETTING_ID = 'global';
 
 /**
  * Initial value used only to create the singleton row. Once the row exists,
- * the value saved by the Host is authoritative; this constant is never used
- * to reject an upload on its own.
+ * the value saved by the Host is authoritative. 0 means "Unlimited": the app
+ * imposes no ceiling and the only bound is the device's free disk space.
  */
-export const DEFAULT_MAX_UPLOAD_MB = 2048;
+export const DEFAULT_MAX_UPLOAD_MB = 0;
 
 /**
  * PostgreSQL stores maxUploadMb as a 32-bit INTEGER. This is a storage guard,
@@ -18,14 +18,18 @@ export const DEFAULT_MAX_UPLOAD_MB = 2048;
 export const MAX_UPLOAD_MB_VALUE = 2_147_483_647;
 
 export type MediaSettingState = {
+  /** 0 means unlimited. */
   maxUploadMb: number;
+  /** 0 means unlimited. */
   maxUploadBytes: number;
+  unlimited: boolean;
   updatedAt: Date | null;
   updatedBy: string | null;
 };
 
 function normalizeMaxUploadMb(value: number | null | undefined): number {
-  if (!Number.isFinite(value) || !value || value < 1) return DEFAULT_MAX_UPLOAD_MB;
+  if (value === 0) return 0;
+  if (!Number.isFinite(value) || !value || value < 0) return DEFAULT_MAX_UPLOAD_MB;
   return Math.min(MAX_UPLOAD_MB_VALUE, Math.floor(value));
 }
 
@@ -38,6 +42,7 @@ function stateFromRow(row: {
   return {
     maxUploadMb,
     maxUploadBytes: maxUploadMb * 1024 * 1024,
+    unlimited: maxUploadMb === 0,
     updatedAt: row.updatedAt,
     updatedBy: row.updatedBy
   };
@@ -52,6 +57,7 @@ export async function getMediaSetting(): Promise<MediaSettingState> {
     return {
       maxUploadMb: DEFAULT_MAX_UPLOAD_MB,
       maxUploadBytes: DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
+      unlimited: DEFAULT_MAX_UPLOAD_MB === 0,
       updatedAt: null,
       updatedBy: null
     };

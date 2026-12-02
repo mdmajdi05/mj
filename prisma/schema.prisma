@@ -141,7 +141,8 @@ model ChatMedia {
 /// saved value is authoritative for images, videos, voice notes and files.
 model MediaSetting {
   id          String   @id @default("global")
-  maxUploadMb Int      @default(2048)
+  /// 0 means unlimited. Any positive value is the Host's explicit ceiling.
+  maxUploadMb Int      @default(0)
   updatedBy   String?
   updatedAt   DateTime @updatedAt
 }
@@ -195,7 +196,7 @@ model NotificationSetting {
   updatedBy String?
   updatedAt DateTime @updatedAt
   /// Admin-configurable push notification copy per event type, e.g.
-  /// { NEW_MESSAGE: "Best deal $10", GAME_MESSAGE: "Pay only $5" }.
+  /// { NOTIFICATION_TITLE: "Study with Game", NEW_MESSAGE: "New activity" }.
   notificationTexts Json?
   /// Admin-configurable incoming call button labels.
   callAcceptText String?

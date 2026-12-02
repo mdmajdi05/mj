@@ -29,8 +29,10 @@ import { notifyUser, emitToUser } from '../services/notifier';
 import { onlineUserIds } from '../services/presence';
 import {
   getNotificationFeatureState,
+  getNotificationTexts,
   isGlobalNotificationsEnabled,
   isPushConfigured,
+  notificationBodyFor,
   setGlobalNotificationsEnabled,
   setNotificationCopies
 } from '../services/notificationSettings';
@@ -41,6 +43,15 @@ import {
   removeStoredMedia,
   storeIncomingMedia
 } from '../services/media-storage';
+import {
+  ChunkConflictError,
+  cancelMediaUpload,
+  completeMediaUpload,
+  createMediaUpload,
+  finishMediaUpload,
+  getMediaUploadStatus,
+  receiveMediaChunk
+} from '../services/chunked-upload';
 
 export const chatRouter = Router();
 chatRouter.use(requireAuth);
@@ -881,6 +892,160 @@ chatRouter.get(
   })
 );
 
+/* ------------------------------------------------------------------ */
+/* Resumable chunked media uploads                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Starts a chunked upload. Each following request carries at most one small
+ * chunk, so the file size is limited only by free disk space instead of any
+ * single-request body cap.
+ */
+chatRouter.post(
+  '/media/uploads',
+  requireChatUnlock,
+  asyncHandler(async (req: AuthRequest, res) => {
+    const parsed = z
+      .object({
+        fileName: z.string().max(400).optional(),
+        mimeType: z.string().max(200).optional(),
+        size: z.number().finite().positive(),
+        chunkSize: z.number().finite().positive().optional()
+      })
+      .safeParse(req.body);
+    if (!parsed.success) throw new HttpError(400, 'Invalid upload request');
+
+    const mimeType = (parsed.data.mimeType || 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const kind = mediaKindOf(mimeType) as 'IMAGE' | 'VIDEO' | 'AUDIO' | 'FILE';
+    const setting = await getMediaSetting();
+    const label =
+      kind === 'IMAGE'
+        ? 'Images'
+        : kind === 'VIDEO'
+          ? 'Videos'
+          : kind === 'AUDIO'
+            ? 'Voice messages'
+            : 'Files';
+    const summary = await createMediaUpload({
+      ownerId: req.user!.id,
+      kind,
+      mimeType,
+      fileName: parsed.data.fileName ? parsed.data.fileName.slice(0, 160) : null,
+      size: Math.floor(parsed.data.size),
+      requestedChunkSize: parsed.data.chunkSize,
+      maxBytes: setting.maxUploadBytes,
+      limitMessage: `${label} must be ${formatUploadLimitFromMb(setting.maxUploadMb)} or smaller`
+    });
+    res.status(201).json(summary);
+  })
+);
+
+chatRouter.get(
+  '/media/uploads/:uploadId',
+  asyncHandler(async (req: AuthRequest, res) => {
+    res.json(await getMediaUploadStatus(req.params.uploadId, req.user!.id));
+  })
+);
+
+chatRouter.put(
+  '/media/uploads/:uploadId/chunks/:index',
+  asyncHandler(async (req: AuthRequest, res) => {
+    const index = Number(req.params.index);
+    if (!Number.isSafeInteger(index) || index < 0) {
+      throw new HttpError(400, 'Invalid chunk index');
+    }
+    try {
+      res.json(
+        await receiveMediaChunk({
+          uploadId: req.params.uploadId,
+          ownerId: req.user!.id,
+          index,
+          request: req
+        })
+      );
+    } catch (error) {
+      if (error instanceof ChunkConflictError) {
+        const status = await getMediaUploadStatus(req.params.uploadId, req.user!.id);
+        res.status(409).json({
+          error: error.message,
+          nextIndex: error.nextIndex,
+          receivedBytes: status.receivedBytes
+        });
+        return;
+      }
+      throw error;
+    }
+  })
+);
+
+chatRouter.post(
+  '/media/uploads/:uploadId/complete',
+  requireChatUnlock,
+  asyncHandler(async (req: AuthRequest, res) => {
+    const uploadId = req.params.uploadId;
+    try {
+      const completed = await completeMediaUpload(uploadId, req.user!.id);
+      const select = {
+        id: true,
+        kind: true,
+        mimeType: true,
+        fileName: true,
+        size: true,
+        storageKey: true
+      } as const;
+
+      let media = completed.mediaId
+        ? await prisma.chatMedia.findUnique({ where: { id: completed.mediaId }, select })
+        : null;
+      if (!media) {
+        media = await prisma.chatMedia.findUnique({
+          where: { storageKey: completed.storageKey },
+          select
+        });
+      }
+      if (!media) {
+        media = await prisma.chatMedia.create({
+          data: {
+            ownerId: req.user!.id,
+            kind: completed.kind,
+            mimeType: completed.mimeType,
+            fileName: completed.fileName,
+            size: completed.size,
+            storageKey: completed.storageKey
+          },
+          select
+        });
+      }
+
+      await finishMediaUpload(uploadId, req.user!.id, media.id);
+      const { storageKey: _storageKey, ...payload } = media;
+      res.status(201).json(payload);
+    } catch (error) {
+      if (error instanceof ChunkConflictError) {
+        const status = await getMediaUploadStatus(uploadId, req.user!.id);
+        res.status(409).json({
+          error: error.message,
+          nextIndex: error.nextIndex,
+          receivedBytes: status.receivedBytes
+        });
+        return;
+      }
+      throw error;
+    }
+  })
+);
+
+chatRouter.delete(
+  '/media/uploads/:uploadId',
+  asyncHandler(async (req: AuthRequest, res) => {
+    await cancelMediaUpload(req.params.uploadId, req.user!.id);
+    res.status(204).end();
+  })
+);
+
 chatRouter.delete(
   '/history',
   requireHost,
@@ -1126,7 +1291,12 @@ chatRouter.get(
       // Host-controlled per-type notification grants for this account.
       adminPushNotifications: userPreferences?.adminPushNotifications ?? true,
       adminButterflyNotifications: userPreferences?.adminButterflyNotifications ?? true,
-      adminSoundNotifications: userPreferences?.adminSoundNotifications ?? true
+      adminSoundNotifications: userPreferences?.adminSoundNotifications ?? true,
+      // Host-written notification copy. Clients use this for in-page browser
+      // notifications so they never show a hardcoded fallback.
+      notificationTexts: feature.notificationTexts ?? {},
+      callAcceptText: feature.callAcceptText ?? 'Pay',
+      callRejectText: feature.callRejectText ?? 'Reject'
     });
   })
 );
@@ -1208,13 +1378,23 @@ chatRouter.get(
 chatRouter.get(
   '/notifications',
   asyncHandler(async (req: AuthRequest, res) => {
-    const rows = await prisma.notification.findMany({
-      where: { userId: req.user!.id },
-      include: { actor: { select: { username: true, role: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 100
-    });
-    res.json(rows);
+    const [rows, texts] = await Promise.all([
+      prisma.notification.findMany({
+        where: { userId: req.user!.id },
+        include: { actor: { select: { username: true, role: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 100
+      }),
+      getNotificationTexts()
+    ]);
+    // Attach the Host-written copy so the in-app bell never falls back to a
+    // derived event label unless no copy exists for that event.
+    res.json(
+      rows.map((row) => ({
+        ...row,
+        displayText: notificationBodyFor(row.eventType, texts)
+      }))
+    );
   })
 );
 
@@ -2353,20 +2533,28 @@ chatRouter.post(
     const parsed = z
       .object({
         enabled: z.boolean().optional(),
-        notificationTexts: z.record(z.string(), z.string()).optional(),
-        callAcceptText: z.string().optional(),
-        callRejectText: z.string().optional()
+        notificationTexts: z
+          .record(z.string().max(64), z.string().max(200))
+          .optional(),
+        callAcceptText: z.string().max(40).optional(),
+        callRejectText: z.string().max(40).optional()
       })
       .safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, 'Invalid notification setting');
 
+    const enabledChanged = parsed.data.enabled !== undefined;
+    const copyChanged =
+      parsed.data.notificationTexts !== undefined ||
+      parsed.data.callAcceptText !== undefined ||
+      parsed.data.callRejectText !== undefined;
+
     let nextState = await getNotificationFeatureState();
 
-    if (parsed.data.enabled !== undefined) {
-      const updated = await setGlobalNotificationsEnabled(parsed.data.enabled, req.user!.id);
+    if (enabledChanged) {
+      const updated = await setGlobalNotificationsEnabled(parsed.data.enabled!, req.user!.id);
       nextState = { ...nextState, enabled: updated.enabled, updatedAt: updated.updatedAt };
     }
-    if (parsed.data.notificationTexts || parsed.data.callAcceptText !== undefined || parsed.data.callRejectText !== undefined) {
+    if (copyChanged) {
       nextState = await setNotificationCopies({
         notificationTexts: parsed.data.notificationTexts,
         callAcceptText: parsed.data.callAcceptText,
@@ -2382,11 +2570,23 @@ chatRouter.post(
       callRejectText: nextState.callRejectText
     });
 
-    // Every connected client updates immediately: when disabled the Settings
-    // options disappear and any in-page browser notification is suppressed.
     const recipients = await prisma.user.findMany({ select: { id: true } });
     for (const recipient of recipients) {
-      emitToUser(recipient.id, 'notification:global', { enabled: nextState.enabled });
+      // Keep the feature toggle and copy updates on separate events. Editing
+      // copy must not tell every user that notifications were re-enabled.
+      if (enabledChanged) {
+        emitToUser(recipient.id, 'notification:global', {
+          enabled: nextState.enabled,
+          updatedAt: nextState.updatedAt
+        });
+      }
+      if (copyChanged) {
+        emitToUser(recipient.id, 'notification:copy', {
+          notificationTexts: nextState.notificationTexts,
+          callAcceptText: nextState.callAcceptText,
+          callRejectText: nextState.callRejectText
+        });
+      }
     }
 
     res.json(nextState);
@@ -2411,8 +2611,9 @@ chatRouter.post(
   asyncHandler(async (req: AuthRequest, res) => {
     const parsed = z
       .object({
-        maxUploadMb: z.number().finite().positive().optional(),
-        value: z.number().finite().positive().optional(),
+        // 0 means Unlimited.
+        maxUploadMb: z.number().finite().min(0).optional(),
+        value: z.number().finite().min(0).optional(),
         unit: z.enum(['MB', 'GB']).optional()
       })
       .safeParse(req.body);
@@ -2426,8 +2627,8 @@ chatRouter.post(
           : undefined;
     if (requestedMb === undefined) throw new HttpError(400, 'Enter an upload limit');
     const maxUploadMb = Math.round(requestedMb);
-    if (!Number.isFinite(maxUploadMb) || maxUploadMb < 1) {
-      throw new HttpError(400, 'The upload limit must be at least 1 MB');
+    if (!Number.isFinite(maxUploadMb) || maxUploadMb < 0) {
+      throw new HttpError(400, 'Enter a valid upload limit, or 0 for Unlimited');
     }
 
     const state = await setMediaUploadLimit(maxUploadMb, req.user!.id);
@@ -2839,37 +3040,43 @@ chatRouter.get(
   '/admin/activity',
   requireHost,
   asyncHandler(async (_req, res) => {
-    const [notifications, calls, logs, permissions, gameSessions] = await Promise.all([
-      prisma.notification.findMany({
-        include: { actor: { select: { username: true, role: true } } },
-        orderBy: { createdAt: 'desc' },
-        take: 100
-      }),
-      prisma.call.findMany({
-        include: {
-          participants: {
-            include: { user: { select: { username: true, role: true } } }
-          }
-        },
-        orderBy: { startedAt: 'desc' },
-        take: 50
-      }),
-      prisma.adminAuditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 100 }),
-      prisma.permission.findMany({
-        include: {
-          requester: { select: { username: true } },
-          grantor: { select: { username: true } }
-        },
-        orderBy: { createdAt: 'desc' }
-      }),
-      prisma.gameSession.findMany({
-        include: { game: { select: { name: true, slug: true } } },
-        orderBy: { startedAt: 'desc' },
-        take: 50
-      })
-    ]);
+    const [notifications, calls, logs, permissions, gameSessions, texts] =
+      await Promise.all([
+        prisma.notification.findMany({
+          include: { actor: { select: { username: true, role: true } } },
+          orderBy: { createdAt: 'desc' },
+          take: 100
+        }),
+        prisma.call.findMany({
+          include: {
+            participants: {
+              include: { user: { select: { username: true, role: true } } }
+            }
+          },
+          orderBy: { startedAt: 'desc' },
+          take: 50
+        }),
+        prisma.adminAuditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 100 }),
+        prisma.permission.findMany({
+          include: {
+            requester: { select: { username: true } },
+            grantor: { select: { username: true } }
+          },
+          orderBy: { createdAt: 'desc' }
+        }),
+        prisma.gameSession.findMany({
+          include: { game: { select: { name: true, slug: true } } },
+          orderBy: { startedAt: 'desc' },
+          take: 50
+        }),
+        getNotificationTexts()
+      ]);
     res.json({
-      notifications,
+      // Keep the Admin feed in sync with the Host-written copy.
+      notifications: notifications.map((row) => ({
+        ...row,
+        displayText: notificationBodyFor(row.eventType, texts)
+      })),
       calls,
       logs,
       permissions,

@@ -77,6 +77,8 @@ export type MessagesPage = {
 export type Notification = {
   id: string;
   eventType: string;
+  /** Host-written copy resolved by the server, when available. */
+  displayText?: string;
   payload?: Record<string, unknown>;
   createdAt: string;
   readAt?: string | null;
@@ -116,6 +118,11 @@ export type Preferences = {
   adminPushNotifications: boolean;
   adminButterflyNotifications: boolean;
   adminSoundNotifications: boolean;
+  /** Host-written notification copy keyed by event type. */
+  notificationTexts: Record<string, string>;
+  /** Admin-controlled incoming call button labels. */
+  callAcceptText: string;
+  callRejectText: string;
 };
 
 export type StudySeedMessage = {
@@ -208,8 +215,11 @@ export type AdminStats = {
 };
 
 export type MediaSettingState = {
+  /** 0 means unlimited. */
   maxUploadMb: number;
+  /** 0 means unlimited. */
   maxUploadBytes: number;
+  unlimited?: boolean;
   updatedAt?: string | null;
   updatedBy?: string | null;
 };

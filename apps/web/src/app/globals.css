@@ -537,8 +537,18 @@ button:disabled {
   gap: 0.7rem;
   overflow-y: auto;
   padding: 1rem;
-  scroll-behavior: smooth;
+  /* Programmatic bottom jumps must be instant. Smooth behavior is added only
+     for deliberate in-feed navigation (e.g. jump to a quoted message). */
+  scroll-behavior: auto;
   overscroll-behavior: contain;
+}
+
+.chat-feed {
+  display: flex;
+  flex: 0 0 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 0.45rem;
 }
 
 /* WhatsApp-style calendar divider between messages from different days. */
@@ -4327,7 +4337,9 @@ button:disabled {
 /* ---------------------------------------------------------------- */
 
 .chat-scroll > .message-row,
-.chat-scroll > .chat-ai-row {
+.chat-scroll > .chat-ai-row,
+.chat-feed > .message-row,
+.chat-feed > .chat-ai-row {
   margin: 0;
 }
 

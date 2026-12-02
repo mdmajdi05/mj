@@ -1,6 +1,14 @@
 'use client';
 
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import {
   Archive,
   BookOpen,
@@ -123,9 +131,14 @@ export function ChatScreen() {
   const [flashId, setFlashId] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const toolsRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef(true);
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const pinFrameRef = useRef<number | null>(null);
   const lastLengthRef = useRef(0);
+  const lastMessageIdRef = useRef('');
   const loadedOnceRef = useRef(false);
   const olderScrollRef = useRef<{ height: number; top: number } | null>(null);
   const wasLoadingOlderRef = useRef(false);
@@ -221,66 +234,183 @@ export function ChatScreen() {
     return () => window.clearTimeout(retry);
   }, [duo.resumeSessionIfNeeded]);
 
-  function scrollToBottom(behavior: ScrollBehavior = 'smooth') {
-    if (behavior === 'auto' && scrollRef.current) {
-      // CSS scroll-behavior is smooth, so jump directly to avoid animating
-      // through the whole history when the newest page first arrives.
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    } else {
-      bottomRef.current?.scrollIntoView({ behavior, block: 'end' });
-    }
-    setNewCount(0);
-    setAtBottom(true);
+  /**
+   * The scroll container has a flex column of message rows. Scrolling to the
+   * true bottom must be instant and repeatable: CSS smooth scrolling makes
+   * `scrollTop = scrollHeight` animate, and that animation is aborted by every
+   * new click or layout change. Force `auto`, set the position directly, then
+   * re-apply on the next frame after React/media has settled.
+   */
+  const pinToBottomNow = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const previous = element.style.scrollBehavior;
+    element.style.scrollBehavior = 'auto';
+    element.scrollTop = element.scrollHeight;
+    // Reading scrollHeight forces layout so the assignment is applied before
+    // the inline style is restored.
+    void element.scrollHeight;
+    element.style.scrollBehavior = previous;
+    lastScrollTopRef.current = element.scrollTop;
+    stickToBottomRef.current = true;
     atBottomRef.current = true;
-  }
+    setAtBottom(true);
+    setNewCount(0);
+  }, []);
 
-  useEffect(() => {
+  const schedulePin = useCallback(() => {
+    if (!stickToBottomRef.current) return;
+    if (pinFrameRef.current !== null) cancelAnimationFrame(pinFrameRef.current);
+    pinFrameRef.current = requestAnimationFrame(() => {
+      pinFrameRef.current = null;
+      if (stickToBottomRef.current) pinToBottomNow();
+    });
+  }, [pinToBottomNow]);
+
+  const scrollToBottom = useCallback(() => {
+    stickToBottomRef.current = true;
+    pinToBottomNow();
+    schedulePin();
+  }, [pinToBottomNow, schedulePin]);
+
+  const lastMessageId = chatMessages.length
+    ? chatMessages[chatMessages.length - 1].id
+    : '';
+
+  useLayoutEffect(() => {
     const length = chatMessages.length;
-    const previous = lastLengthRef.current;
+    const previousLength = lastLengthRef.current;
+    const previousLastId = lastMessageIdRef.current;
     lastLengthRef.current = length;
+    lastMessageIdRef.current = lastMessageId;
+
     if (!length) {
       loadedOnceRef.current = false;
+      stickToBottomRef.current = true;
       return;
     }
     if (!loadedOnceRef.current) {
       loadedOnceRef.current = true;
-      scrollToBottom('auto');
+      stickToBottomRef.current = true;
+      pinToBottomNow();
+      schedulePin();
       return;
     }
     // Older history was prepended: keep the reader exactly where they were.
     if (olderScrollRef.current) return;
-    if (length > previous) {
-      if (atBottomRef.current) scrollToBottom('smooth');
-      else setNewCount((count) => count + (length - previous));
-    }
-  }, [chatMessages.length]);
 
-  useEffect(() => {
+    const changed = length !== previousLength || lastMessageId !== previousLastId;
+    if (!changed) return;
+
+    if (stickToBottomRef.current) {
+      pinToBottomNow();
+      schedulePin();
+    } else if (length > previousLength) {
+      setNewCount((count) => count + (length - previousLength));
+    }
+  }, [
+    chatMessages.length,
+    lastMessageId,
+    pinToBottomNow,
+    schedulePin
+  ]);
+
+  // A different conversation always starts pinned to its newest message, even
+  // when both conversations happen to have the same number of messages.
+  useLayoutEffect(() => {
+    loadedOnceRef.current = false;
+    lastLengthRef.current = 0;
+    lastMessageIdRef.current = '';
+    stickToBottomRef.current = true;
+    atBottomRef.current = true;
+  }, [duo.activePeerId]);
+
+  useLayoutEffect(() => {
     const wasLoading = wasLoadingOlderRef.current;
     wasLoadingOlderRef.current = duo.loadingOlder;
     if (!wasLoading || duo.loadingOlder) return;
+
     const element = scrollRef.current;
     const snapshot = olderScrollRef.current;
     olderScrollRef.current = null;
     if (!element || !snapshot) return;
+    if (stickToBottomRef.current) {
+      // History was only auto-filled to make the viewport scrollable.
+      pinToBottomNow();
+      return;
+    }
     // Preserve the viewport after the older page is inserted above it.
-    const behavior = element.style.scrollBehavior;
+    const previous = element.style.scrollBehavior;
     element.style.scrollBehavior = 'auto';
     element.scrollTop = snapshot.top + (element.scrollHeight - snapshot.height);
-    element.style.scrollBehavior = behavior;
-  }, [duo.loadingOlder]);
+    void element.scrollHeight;
+    element.style.scrollBehavior = previous;
+  }, [duo.loadingOlder, pinToBottomNow]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (!element || !duo.hasMoreMessages || duo.loadingOlder || olderScrollRef.current) return;
+    if (
+      !element ||
+      element.clientHeight === 0 ||
+      !duo.hasMoreMessages ||
+      duo.loadingOlder ||
+      olderScrollRef.current
+    ) {
+      return;
+    }
     // If the first page does not fill the viewport there is no scrollbar to
     // reach the top with, so fetch earlier pages until the screen is full.
     if (element.scrollHeight > element.clientHeight + 40) return;
     void duo.loadOlderMessages().catch(() => undefined);
   }, [chatMessages.length, duo.hasMoreMessages, duo.loadingOlder]);
 
+  // Lazy media, date dividers, the typing row and the mobile keyboard can all
+  // change the feed height after React commits. Stay pinned while the reader is
+  // at the bottom, but never fight a deliberate scroll upwards.
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    const feed = feedRef.current;
+    if (!element || !feed) return;
+
+    let frame = 0;
+    const schedule = () => {
+      if (!stickToBottomRef.current) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (stickToBottomRef.current) pinToBottomNow();
+      });
+    };
+
+    const observer = new ResizeObserver(schedule);
+    observer.observe(feed);
+    const onMediaLoad = () => schedule();
+    feed.addEventListener('load', onMediaLoad, true);
+    feed.addEventListener('loadedmetadata', onMediaLoad, true);
+
+    const viewport = window.visualViewport;
+    viewport?.addEventListener('resize', schedule);
+    viewport?.addEventListener('scroll', schedule);
+    window.addEventListener('resize', schedule);
+
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      feed.removeEventListener('load', onMediaLoad, true);
+      feed.removeEventListener('loadedmetadata', onMediaLoad, true);
+      viewport?.removeEventListener('resize', schedule);
+      viewport?.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [pinToBottomNow]);
+
   useEffect(() => {
-    if (duo.peerTyping && atBottomRef.current) scrollToBottom('smooth');
+    return () => {
+      if (pinFrameRef.current !== null) cancelAnimationFrame(pinFrameRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (duo.peerTyping && atBottomRef.current) scrollToBottom();
   }, [duo.peerTyping]);
 
   useEffect(() => {
@@ -315,16 +445,33 @@ export function ChatScreen() {
     const element = scrollRef.current;
     if (!element) return;
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-    const near = distance < 120;
+    const near = distance <= 48;
+    // Content growing below the viewport (lazy images/videos) leaves scrollTop
+    // unchanged, so it must not look like the reader scrolled away. Only an
+    // actual upward movement releases the bottom pin.
+    const movedUp = element.scrollTop < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = element.scrollTop;
+    if (near) {
+      stickToBottomRef.current = true;
+    } else if (movedUp) {
+      stickToBottomRef.current = false;
+    }
     atBottomRef.current = near;
     setAtBottom(near);
     if (near) setNewCount(0);
 
-    // WhatsApp-style history loading: reaching the top fetches the page before
-    // the oldest cached message without moving the reader's viewport.
-    const nearTop = element.scrollTop < 120;
+    // Only a genuine user scroll at the very top loads older history. An
+    // initial programmatic jump must never be mistaken for reaching the top.
+    const nearTop = element.scrollTop <= 16;
     const canScroll = element.scrollHeight > element.clientHeight + 40;
-    if (nearTop && canScroll && duo.hasMoreMessages && !duo.loadingOlder && !olderScrollRef.current) {
+    if (
+      !near &&
+      nearTop &&
+      canScroll &&
+      duo.hasMoreMessages &&
+      !duo.loadingOlder &&
+      !olderScrollRef.current
+    ) {
       olderScrollRef.current = { height: element.scrollHeight, top: element.scrollTop };
       void duo.loadOlderMessages().catch(() => undefined);
     }
@@ -393,10 +540,15 @@ export function ChatScreen() {
   function discardPending(id: string) {
     uploadAbortRef.current.get(id)?.abort();
     uploadAbortRef.current.delete(id);
+    const item = pendingRef.current.find((entry) => entry.id === id);
+    if (item?.uploadId) {
+      // Explicit removal also deletes the server-side partial upload.
+      void duo.cancelMediaUpload(item.uploadId, item.preparedFile ?? item.file);
+    }
     setPending((current) => {
-      const item = current.find((entry) => entry.id === id);
-      if (item) URL.revokeObjectURL(item.previewUrl);
-      return current.filter((entry) => entry.id !== id);
+      const entry = current.find((item) => item.id === id);
+      if (entry) URL.revokeObjectURL(entry.previewUrl);
+      return current.filter((item) => item.id !== id);
     });
   }
 
@@ -404,6 +556,11 @@ export function ChatScreen() {
     uploadRunRef.current += 1;
     uploadAbortRef.current.forEach((controller) => controller.abort());
     uploadAbortRef.current.clear();
+    pendingRef.current.forEach((item) => {
+      if (item.uploadId) {
+        void duo.cancelMediaUpload(item.uploadId, item.preparedFile ?? item.file);
+      }
+    });
     setPending((current) => {
       current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
       return [];
@@ -426,28 +583,54 @@ export function ChatScreen() {
       updatePending(item.id, { status: 'uploading', progress: 0, error: undefined });
 
       // Photos are resized/re-encoded before upload. Oversized videos are
-      // compressed in the browser first (compression uses the first 90% of
-      // the progress bar, the actual upload the last 10%). Documents are sent
-      // as-is.
-      const uploadFile =
-        item.kind === 'VIDEO'
-          ? await prepareVideoForUpload(item.file, (fraction) =>
-              updatePending(item.id, { progress: Math.round(fraction * 90) })
-            )
-          : await prepareImageForUpload(item.file);
-      if (run !== uploadRunRef.current) break;
+      // compressed in the browser only when reasonably possible; enormous
+      // videos go straight to the resumable uploader. Once prepared, the exact
+      // bytes are kept in the tray so retry resumes the same server session.
+      let uploadFile = item.preparedFile;
+      let compressionUsed = false;
+      if (!uploadFile) {
+        if (item.kind === 'VIDEO') {
+          const prepared = await prepareVideoForUpload(item.file, (fraction) =>
+            updatePending(item.id, { progress: Math.round(fraction * 90) })
+          );
+          uploadFile = prepared.file;
+          compressionUsed = prepared.compressed;
+        } else {
+          uploadFile = await prepareImageForUpload(item.file);
+        }
+        if (run !== uploadRunRef.current) break;
+        updatePending(item.id, { preparedFile: uploadFile });
+      }
+
+      let sessionId = item.uploadId;
+      let latestPercent = item.progress;
       const controller = new AbortController();
       uploadAbortRef.current.set(item.id, controller);
+
+      const mapProgress = (progress: number) => {
+        const value = compressionUsed ? 90 + Math.round(progress * 0.1) : progress;
+        latestPercent = Math.min(99, value);
+        updatePending(item.id, { progress: latestPercent });
+      };
 
       const sent = await duo.sendMedia(
         uploadFile,
         replyId,
-        (progress) =>
-          updatePending(item.id, {
-            progress: 90 + Math.round(progress * 10)
-          }),
+        mapProgress,
         !captionSent ? caption : '',
-        controller.signal
+        controller.signal,
+        {
+          uploadId: sessionId,
+          onSnapshot: (snapshot) => {
+            sessionId = snapshot.uploadId;
+            updatePending(item.id, {
+              uploadId: snapshot.uploadId,
+              uploadedBytes: snapshot.uploadedBytes,
+              totalBytes: snapshot.totalBytes,
+              nextIndex: snapshot.nextIndex
+            });
+          }
+        }
       );
       uploadAbortRef.current.delete(item.id);
       if (run !== uploadRunRef.current) break;
@@ -458,11 +641,22 @@ export function ChatScreen() {
         discardPending(item.id);
         scrollToBottom();
       } else if (!controller.signal.aborted) {
-        updatePending(item.id, {
-          status: 'error',
-          error: 'Upload failed. Tap retry.',
-          progress: 0
-        });
+        if (sessionId) {
+          // Network drop: keep the server session and bytes, and let the user
+          // retry from the last confirmed chunk.
+          updatePending(item.id, {
+            status: 'paused',
+            uploadId: sessionId,
+            progress: latestPercent,
+            error: `Connection lost — tap retry to resume from ${latestPercent}%`
+          });
+        } else {
+          updatePending(item.id, {
+            status: 'error',
+            error: 'Upload failed. Tap retry.',
+            progress: 0
+          });
+        }
       }
     }
 
@@ -546,6 +740,7 @@ export function ChatScreen() {
       return;
     }
     const element = document.getElementById(`msg-${item.key}`);
+    stickToBottomRef.current = false;
     element?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setFlashId(id);
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
@@ -899,6 +1094,7 @@ export function ChatScreen() {
         <div className="panel chat-panel chat-panel-flat">
           <div className="chat-scroll-wrap">
             <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
+            <div className="chat-feed" ref={feedRef}>
             {duo.loadingOlder && (
               <div className="chat-history-loader" aria-live="polite">
                 <span className="chat-history-spinner" aria-hidden />
@@ -980,6 +1176,7 @@ export function ChatScreen() {
               </div>
             )}
             <div ref={bottomRef} />
+            </div>
           </div>
             {(!atBottom || newCount > 0) && (
               <button

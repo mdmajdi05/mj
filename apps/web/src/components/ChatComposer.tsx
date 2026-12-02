@@ -40,9 +40,16 @@ export type PendingAttachment = {
   file: File;
   previewUrl: string;
   kind: 'IMAGE' | 'VIDEO' | 'AUDIO' | 'FILE';
-  status: 'ready' | 'uploading' | 'error';
+  status: 'ready' | 'uploading' | 'paused' | 'error';
   progress: number;
   error?: string;
+  /** Prepared (resized/compressed) bytes reused by retry so resume stays valid. */
+  preparedFile?: File;
+  /** Server chunk session, kept so retry continues instead of restarting. */
+  uploadId?: string;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  nextIndex?: number;
 };
 
 type ChatComposerProps = {
@@ -601,18 +608,24 @@ export function ChatComposer({
                   <span className="composer-pending-name">{item.file.name}</span>
                   <span className="composer-pending-size">
                     {item.status === 'uploading'
-                      ? `${item.progress}%`
-                      : item.status === 'error'
-                        ? item.error || 'Upload failed'
-                        : formatSize(item.file.size)}
+                      ? item.totalBytes
+                        ? `${item.progress}% · ${formatSize(
+                            item.uploadedBytes ?? 0
+                          )} / ${formatSize(item.totalBytes)}`
+                        : `${item.progress}%`
+                      : item.status === 'paused'
+                        ? `Paused at ${item.progress}% — tap retry to resume`
+                        : item.status === 'error'
+                          ? item.error || 'Upload failed'
+                          : formatSize(item.file.size)}
                   </span>
                 </span>
-                {item.status === 'uploading' && (
+                {(item.status === 'uploading' || item.status === 'paused') && (
                   <span className="composer-pending-progress">
                     <span style={{ width: `${item.progress}%` }} />
                   </span>
                 )}
-                {item.status === 'error' ? (
+                {item.status === 'error' || item.status === 'paused' ? (
                   <button
                     type="button"
                     className="composer-pending-action"

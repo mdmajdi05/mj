@@ -12,6 +12,7 @@ import { originGuard } from './lib/origin';
 import { HttpError } from './lib/http-error';
 import { prisma } from './lib/prisma';
 import { cleanupTemporaryMediaFiles } from './services/media-storage';
+import { cleanupAbandonedUploads } from './services/chunked-upload';
 
 const app = express();
 const server = http.createServer(app);
@@ -40,10 +41,13 @@ app.use(
   })
 );
 const jsonParser = express.json({ limit: '32kb' });
+const chunkPutPattern = /^\/api\/chat\/media\/uploads\/[^/]+\/chunks\/\d+$/;
 app.use((req, res, next) => {
   // Media uploads stream their raw body to disk; the JSON parser must not
   // consume or buffer it, even if a client labels the file application/json.
   if (req.method === 'POST' && req.path === '/api/chat/media') return next();
+  // Chunk bodies are raw bytes too, and each one is small by design.
+  if (req.method === 'PUT' && chunkPutPattern.test(req.path)) return next();
   return jsonParser(req, res, next);
 });
 app.use(cookieParser());
@@ -94,8 +98,16 @@ const port = Number(process.env.PORT || 4000);
 server.requestTimeout = 1_800_000;
 server.headersTimeout = 120_000;
 
-void cleanupTemporaryMediaFiles()
+let uploadCleanupTimer: ReturnType<typeof setInterval> | null = null;
+
+void Promise.all([cleanupTemporaryMediaFiles(), cleanupAbandonedUploads()])
   .then(() => {
+    uploadCleanupTimer = setInterval(() => {
+      void cleanupAbandonedUploads().catch((error: unknown) => {
+        console.error('Failed to clean up abandoned media uploads', error);
+      });
+    }, 60 * 60 * 1000);
+    uploadCleanupTimer.unref();
     server.listen(port, () => {
       console.log(`Study with Game API listening on ${port}`);
       console.log(`Allowed web origins: ${allowedOrigins.join(', ')}`);
@@ -108,6 +120,7 @@ void cleanupTemporaryMediaFiles()
 
 async function shutdown(signal: string) {
   console.log(`Received ${signal}; shutting down.`);
+  if (uploadCleanupTimer) clearInterval(uploadCleanupTimer);
   io.close();
   server.close(async () => {
     await prisma.$disconnect().catch(() => undefined);

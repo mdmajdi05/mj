@@ -12,6 +12,11 @@ import {
 import { io, type Socket } from 'socket.io-client';
 import { API, api, ApiError } from '@/lib/api';
 import { formatUploadLimitFromMb } from '@/lib/uploadLimits';
+import {
+  cancelChunkedUpload,
+  uploadMediaResumable,
+  type UploadSnapshot
+} from '@/lib/chunkedUpload';
 import { browserHasGrant, rememberBrowserGrant, replayBrowserGrants } from '@/lib/browserPermissions';
 import { mediaInteractionActive } from '@/lib/mediaGuard';
 import type {
@@ -58,7 +63,17 @@ const defaultPreferences: Preferences = {
   pushConfigured: true,
   adminPushNotifications: true,
   adminButterflyNotifications: true,
-  adminSoundNotifications: true
+  adminSoundNotifications: true,
+  notificationTexts: {
+    NEW_MESSAGE: 'New activity',
+    GAME_MESSAGE: 'New activity',
+    CALL_INCOMING: 'New activity',
+    PERMISSION_REQUEST: 'New permission request',
+    ACTIVITY: 'New activity',
+    NOTIFICATION_TITLE: 'Study with Game'
+  },
+  callAcceptText: 'Pay',
+  callRejectText: 'Reject'
 };
 
 /**
@@ -374,7 +389,7 @@ export function useDuoApp() {
     }
   }, []);
 
-  const showBrowserNotification = useCallback(() => {
+  const showBrowserNotification = useCallback((copy?: { title?: string; body?: string }) => {
     const currentPrefs = prefsRef.current;
     if (!currentPrefs.notificationsAvailable) return;
     if (!currentPrefs.chatNotifications) return;
@@ -383,18 +398,35 @@ export function useDuoApp() {
     if (!currentPrefs.browser) return;
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     if (Notification.permission !== 'granted') return;
-    // Generic copy only — never include message text or the sender.
+    // Host-written copy only — never include message text or the sender.
+    const title =
+      copy?.title?.trim() ||
+      currentPrefs.notificationTexts?.NOTIFICATION_TITLE?.trim() ||
+      'Study with Game';
+    const body =
+      copy?.body?.trim() ||
+      currentPrefs.notificationTexts?.NEW_MESSAGE?.trim() ||
+      currentPrefs.notificationTexts?.ACTIVITY?.trim() ||
+      'New activity';
     const options: NotificationOptions = {
-      body: 'You have a new message',
+      body,
       tag: 'study-with-game',
-      silent: true
+      silent: true,
+      data: { url: '/?open=chat' }
     };
     if ('serviceWorker' in navigator) {
-      void navigator.serviceWorker.ready
-        .then((registration) => registration.showNotification('Study with Game', options))
+      void navigator.serviceWorker
+        .getRegistration()
+        .then(async (registration) => {
+          if (registration) {
+            await registration.showNotification(title, options);
+          } else {
+            new Notification(title, options);
+          }
+        })
         .catch(() => {
           try {
-            new Notification('Study with Game', options);
+            new Notification(title, options);
           } catch {
             // Some browsers only allow service-worker notifications.
           }
@@ -402,7 +434,7 @@ export function useDuoApp() {
       return;
     }
     try {
-      new Notification('Study with Game', options);
+      new Notification(title, options);
     } catch {
       // Notifications are not available in this browser.
     }
@@ -575,8 +607,10 @@ export function useDuoApp() {
         if (
           Number.isFinite(limit.maxUploadBytes) &&
           Number.isFinite(limit.maxUploadMb) &&
-          limit.maxUploadBytes > 0
+          limit.maxUploadBytes >= 0 &&
+          limit.maxUploadMb >= 0
         ) {
+          // 0 means Unlimited and is a valid, authoritative value.
           setUploadLimit({ mb: limit.maxUploadMb, bytes: limit.maxUploadBytes });
         }
       })
@@ -1528,9 +1562,10 @@ export function useDuoApp() {
           if (
             Number.isFinite(limit.maxUploadMb) &&
             Number.isFinite(limit.maxUploadBytes) &&
-            limit.maxUploadMb > 0 &&
-            limit.maxUploadBytes > 0
+            limit.maxUploadMb >= 0 &&
+            limit.maxUploadBytes >= 0
           ) {
+            // 0 means Unlimited; never keep a stale cap after reconnect.
             setUploadLimit({ mb: limit.maxUploadMb, bytes: limit.maxUploadBytes });
           }
         })
@@ -1704,11 +1739,38 @@ export function useDuoApp() {
       showNotice('Game Chat messages were cleared.');
     });
 
-    socket.on('notification:butterfly', (payload: { id: string }) => {
-      addButterfly(String(payload.id));
-      playNotificationSound();
-      showBrowserNotification();
-    });
+    socket.on(
+      'notification:butterfly',
+      (payload: { id: string; title?: string; body?: string; displayText?: string }) => {
+        addButterfly(String(payload.id));
+        playNotificationSound();
+        showBrowserNotification({
+          title: payload?.title,
+          body: payload?.body || payload?.displayText
+        });
+      }
+    );
+
+    // Copy updates are separate from the global on/off switch so editing text
+    // never tells everyone that notifications were re-enabled.
+    socket.on(
+      'notification:copy',
+      (payload: {
+        notificationTexts?: Record<string, string>;
+        callAcceptText?: string;
+        callRejectText?: string;
+      }) => {
+        const patch: Partial<Preferences> = {};
+        if (payload?.notificationTexts) {
+          patch.notificationTexts = payload.notificationTexts;
+        }
+        if (payload?.callAcceptText) patch.callAcceptText = payload.callAcceptText;
+        if (payload?.callRejectText) patch.callRejectText = payload.callRejectText;
+        if (!Object.keys(patch).length) return;
+        setPrefs((current) => ({ ...current, ...patch }));
+        prefsRef.current = { ...prefsRef.current, ...patch };
+      }
+    );
 
     socket.on('notification:new', () => {
       void loadNotifications().catch(() => undefined);
@@ -1772,7 +1834,8 @@ export function useDuoApp() {
       (payload: { maxUploadMb?: number; maxUploadBytes?: number }) => {
         const mb = Number(payload?.maxUploadMb);
         const bytes = Number(payload?.maxUploadBytes);
-        if (!Number.isFinite(mb) || !Number.isFinite(bytes) || mb <= 0 || bytes <= 0) return;
+        if (!Number.isFinite(mb) || !Number.isFinite(bytes) || mb < 0 || bytes < 0) return;
+        // 0 means Unlimited and must be accepted, not ignored.
         setUploadLimit({ mb, bytes });
         showNotice(`Upload limit updated to ${formatUploadLimitFromMb(mb)}.`);
       }
@@ -2084,7 +2147,12 @@ export function useDuoApp() {
       replyToId?: string | null,
       onProgress?: (percent: number) => void,
       content = '',
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      options?: {
+        /** Resume an existing chunked session instead of starting a new one. */
+        uploadId?: string;
+        onSnapshot?: (snapshot: UploadSnapshot) => void;
+      }
     ) => {
       const mime = file.type || '';
       const kind = mime.startsWith('image/')
@@ -2116,62 +2184,12 @@ export function useDuoApp() {
       }
 
       try {
-        const media = await new Promise<{ id: string }>((resolve, reject) => {
-          if (signal?.aborted) {
-            reject(new Error('Upload cancelled.'));
-            return;
-          }
-          const request = new XMLHttpRequest();
-          request.open('POST', `${API}/api/chat/media`);
-          request.withCredentials = true;
-          const stop = () => request.abort();
-          signal?.addEventListener('abort', stop, { once: true });
-          request.setRequestHeader(
-            'Content-Type',
-            kind === 'FILE' ? 'application/octet-stream' : mime || 'application/octet-stream'
-          );
-          request.setRequestHeader(
-            'X-File-Name',
-            encodeURIComponent(file.name || 'attachment')
-          );
-          request.upload.onprogress = (event) => {
-            if (!event.lengthComputable || !onProgress) return;
-            onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
-          };
-          request.onerror = () => {
-            signal?.removeEventListener('abort', stop);
-            reject(new Error('Upload failed. Check your connection.'));
-          };
-          request.onabort = () => {
-            signal?.removeEventListener('abort', stop);
-            reject(new Error('Upload cancelled.'));
-          };
-          request.onload = () => {
-            signal?.removeEventListener('abort', stop);
-            let data: any = {};
-            try {
-              data = JSON.parse(request.responseText || '{}');
-            } catch {
-              data = {};
-            }
-            if (request.status < 200 || request.status >= 300 || !data?.id) {
-              if (request.status === 413) {
-                reject(
-                  new Error(
-                    typeof data?.error === 'string' && data.error
-                      ? data.error
-                      : 'This upload was rejected as too large. Check the Admin upload limit and any reverse proxy in front of the server.'
-                  )
-                );
-                return;
-              }
-              reject(new Error(data?.error || `Upload failed (${request.status})`));
-              return;
-            }
-            onProgress?.(100);
-            resolve(data);
-          };
-          request.send(file);
+        // Chunked + resumable: the file is never buffered as one giant request.
+        const media = await uploadMediaResumable(file, {
+          uploadId: options?.uploadId,
+          signal,
+          onProgress,
+          onSnapshot: options?.onSnapshot
         });
 
         if (signal?.aborted) return false;
@@ -2205,12 +2223,20 @@ export function useDuoApp() {
         );
         return true;
       } catch (cause) {
+        // A user-initiated cancel is not an error worth a toast.
+        if (signal?.aborted) return false;
         showError(cause instanceof Error ? cause.message : 'Attachment could not be sent');
         return false;
       }
     },
     [showError, uploadLimit]
   );
+
+  /** Explicitly removes an in-progress chunked session (cancel/remove tray). */
+  const cancelMediaUpload = useCallback(async (uploadId?: string, file?: File) => {
+    if (!uploadId && !file) return;
+    await cancelChunkedUpload(uploadId || (file as File), file).catch(() => undefined);
+  }, []);
 
   /** Edits one of this account's own messages within the 5 minute window. */
   const editMessage = useCallback(
@@ -2601,6 +2627,7 @@ export function useDuoApp() {
     remoteMic,
     sendMessage,
     sendMedia,
+    cancelMediaUpload,
     editMessage,
     unlockWithPromo,
     restoreChat,

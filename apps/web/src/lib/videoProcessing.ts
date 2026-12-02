@@ -12,6 +12,13 @@
  */
 
 const COMPRESS_THRESHOLD = 120 * 1024 * 1024; // 120 MB
+/**
+ * Re-encoding a huge video in the browser takes hours and is likely to fail
+ * before the upload even starts. Above this size the original bytes are sent
+ * through the resumable chunk uploader instead.
+ */
+const MAX_COMPRESS_INPUT = 512 * 1024 * 1024; // 512 MB
+const MAX_COMPRESS_DURATION = 20 * 60; // 20 minutes
 const MAX_DIMENSION = 1280;
 const TARGET_BITRATE = 2_500_000;
 const AUDIO_BITRATE = 96_000;
@@ -39,16 +46,25 @@ function even(value: number) {
   return Math.max(2, Math.round(value / 2) * 2);
 }
 
+export type PreparedVideo = {
+  file: File;
+  /** True only when the returned file is a browser re-encode. */
+  compressed: boolean;
+};
+
 export async function prepareVideoForUpload(
   file: File,
   onProgress?: (fraction: number) => void
-): Promise<File> {
-  if (typeof window === 'undefined') return file;
-  if (!file.type.startsWith('video/')) return file;
+): Promise<PreparedVideo> {
+  const passthrough: PreparedVideo = { file, compressed: false };
+  if (typeof window === 'undefined') return passthrough;
+  if (!file.type.startsWith('video/')) return passthrough;
   // Small and medium videos are already fine; re-encoding costs real time.
-  if (file.size <= COMPRESS_THRESHOLD) return file;
+  if (file.size <= COMPRESS_THRESHOLD) return passthrough;
+  // Very large videos must go straight to the resumable uploader.
+  if (file.size > MAX_COMPRESS_INPUT) return passthrough;
   const mimeType = pickRecorderType();
-  if (!mimeType) return file;
+  if (!mimeType) return passthrough;
 
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
@@ -82,8 +98,9 @@ export async function prepareVideoForUpload(
       !Number.isFinite(video.duration) ||
       video.duration <= 0
     ) {
-      return file;
+      return passthrough;
     }
+    if (video.duration > MAX_COMPRESS_DURATION) return passthrough;
 
     const scale = Math.min(
       1,
@@ -96,9 +113,9 @@ export async function prepareVideoForUpload(
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext('2d');
-    if (!context) return file;
+    if (!context) return passthrough;
 
-    if (typeof canvas.captureStream !== 'function') return file;
+    if (typeof canvas.captureStream !== 'function') return passthrough;
     canvasStream = canvas.captureStream(30);
 
     // Keep the audio track alive through the canvas recording. It is routed to
@@ -169,17 +186,20 @@ export async function prepareVideoForUpload(
     recorder.stop();
     const blob = await recorded;
 
-    if (!blob.size || blob.size >= file.size) return file;
+    if (!blob.size || blob.size >= file.size) return passthrough;
 
     const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
     const baseName = file.name.replace(/\.[^.]+$/, '') || 'video';
-    return new File([blob], `${baseName}-compressed.${extension}`, {
-      type: blob.type,
-      lastModified: Date.now()
-    });
+    return {
+      file: new File([blob], `${baseName}-compressed.${extension}`, {
+        type: blob.type,
+        lastModified: Date.now()
+      }),
+      compressed: true
+    };
   } catch {
     // Any decode/recording failure falls back to the original upload.
-    return file;
+    return passthrough;
   } finally {
     video.pause();
     video.removeAttribute('src');

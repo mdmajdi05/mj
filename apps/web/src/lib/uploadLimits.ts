@@ -7,7 +7,9 @@
  * reintroduce an old cap.
  */
 export function formatUploadLimitFromMb(mb: number) {
-  if (!Number.isFinite(mb) || mb <= 0) return 'Not set';
+  // 0 is the Host's explicit "Unlimited" choice.
+  if (mb === 0) return 'Unlimited';
+  if (!Number.isFinite(mb) || mb < 0) return 'Not set';
   if (mb >= 1024) {
     const gb = mb / 1024;
     return `${Number.isInteger(gb) ? gb : Number(gb.toFixed(2))} GB`;

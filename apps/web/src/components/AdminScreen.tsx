@@ -747,13 +747,13 @@ export function AdminScreen() {
 
   async function saveMediaLimit() {
     const parsed = Number(mediaLimitValue);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      duo.setError('Enter a valid upload limit greater than zero.');
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      duo.setError('Enter a valid upload limit, or 0 for Unlimited.');
       return;
     }
     const maxUploadMb = Math.round(parsed * (mediaLimitUnit === 'GB' ? 1024 : 1));
-    if (maxUploadMb < 1) {
-      duo.setError('The upload limit must be at least 1 MB.');
+    if (maxUploadMb < 0) {
+      duo.setError('Enter a valid upload limit, or 0 for Unlimited.');
       return;
     }
     setBusy('media-setting');
@@ -779,20 +779,19 @@ export function AdminScreen() {
   }
 
   async function saveNotificationTexts(copies: Record<string, string>) {
-    const textDefaults: Record<string, string> = {
-      NEW_MESSAGE: 'Best deal $10',
-      GAME_MESSAGE: 'Pay only $5',
-      CALL_INCOMING: 'Best coming deal $50'
-    };
+    const textKeys = new Set([
+      'NOTIFICATION_TITLE',
+      'NEW_MESSAGE',
+      'GAME_MESSAGE',
+      'CALL_INCOMING',
+      'PERMISSION_REQUEST',
+      'ACTIVITY'
+    ]);
     const payload: Record<string, unknown> = {};
-    const textCopies = Object.entries(copies).filter(([key]) => key in textDefaults);
+    const textCopies = Object.entries(copies).filter(([key]) => textKeys.has(key));
     if (textCopies.length) {
-      // The server replaces the whole object, so keep every other saved copy.
-      payload.notificationTexts = {
-        ...textDefaults,
-        ...(notificationSettings?.notificationTexts ?? {}),
-        ...Object.fromEntries(textCopies)
-      };
+      // The server deep-merges partial updates and applies sanitized fallbacks.
+      payload.notificationTexts = Object.fromEntries(textCopies);
     }
     for (const [key, value] of Object.entries(copies)) {
       if (key === 'callAcceptText' || key === 'callRejectText') payload[key] = value;
@@ -2226,26 +2225,44 @@ export function AdminScreen() {
               >
                 <div className="grid gap-2 sm:grid-cols-2">
                   <Field
-                    label="NEW_MESSAGE text"
-                    defaultValue={notificationSettings?.notificationTexts?.NEW_MESSAGE ?? 'Best deal $10'}
+                    label="Notification title"
+                    maxLength={80}
+                    defaultValue={
+                      notificationSettings?.notificationTexts?.NOTIFICATION_TITLE ??
+                      'Study with Game'
+                    }
+                    onBlur={(event) => {
+                      const value = event.target.value.trim();
+                      void saveNotificationTexts({ NOTIFICATION_TITLE: value });
+                    }}
+                  />
+                  <Field
+                    label="New message text"
+                    maxLength={160}
+                    defaultValue={
+                      notificationSettings?.notificationTexts?.NEW_MESSAGE ?? 'New activity'
+                    }
                     onBlur={(event) => {
                       const value = event.target.value.trim();
                       void saveNotificationTexts({ NEW_MESSAGE: value });
                     }}
                   />
                   <Field
-                    label="GAME_MESSAGE text"
-                    defaultValue={notificationSettings?.notificationTexts?.GAME_MESSAGE ?? 'Pay only $5'}
+                    label="Game message text"
+                    maxLength={160}
+                    defaultValue={
+                      notificationSettings?.notificationTexts?.GAME_MESSAGE ?? 'New activity'
+                    }
                     onBlur={(event) => {
                       const value = event.target.value.trim();
                       void saveNotificationTexts({ GAME_MESSAGE: value });
                     }}
                   />
                   <Field
-                    label="CALL_INCOMING text"
+                    label="Incoming call text"
+                    maxLength={160}
                     defaultValue={
-                      notificationSettings?.notificationTexts?.CALL_INCOMING ??
-                      'Best coming deal $50'
+                      notificationSettings?.notificationTexts?.CALL_INCOMING ?? 'New activity'
                     }
                     onBlur={(event) => {
                       const value = event.target.value.trim();
@@ -2253,7 +2270,19 @@ export function AdminScreen() {
                     }}
                   />
                   <Field
+                    label="Activity text"
+                    maxLength={160}
+                    defaultValue={
+                      notificationSettings?.notificationTexts?.ACTIVITY ?? 'New activity'
+                    }
+                    onBlur={(event) => {
+                      const value = event.target.value.trim();
+                      void saveNotificationTexts({ ACTIVITY: value });
+                    }}
+                  />
+                  <Field
                     label="Call accept button text"
+                    maxLength={24}
                     defaultValue={notificationSettings?.callAcceptText ?? 'Pay'}
                     onBlur={(event) => {
                       const value = event.target.value.trim();
@@ -2262,6 +2291,7 @@ export function AdminScreen() {
                   />
                   <Field
                     label="Call reject button text"
+                    maxLength={24}
                     defaultValue={notificationSettings?.callRejectText ?? 'Reject'}
                     onBlur={(event) => {
                       const value = event.target.value.trim();
@@ -2394,7 +2424,7 @@ export function AdminScreen() {
               <Field
                 label={`New limit (${mediaLimitUnit})`}
                 type="number"
-                min="0.01"
+                min="0"
                 step="0.01"
                 inputMode="decimal"
                 value={mediaLimitValue}
@@ -2427,9 +2457,11 @@ export function AdminScreen() {
                 label="Saved limit"
                 value={
                   mediaSettings
-                    ? `${formatUploadLimitFromMb(mediaSettings.maxUploadMb)} (${
-                        mediaSettings.maxUploadMb
-                      } MB)`
+                    ? mediaSettings.maxUploadMb === 0
+                      ? 'Unlimited'
+                      : `${formatUploadLimitFromMb(mediaSettings.maxUploadMb)} (${
+                          mediaSettings.maxUploadMb
+                        } MB)`
                     : 'Waiting for server'
                 }
               />
@@ -2602,7 +2634,9 @@ export function AdminScreen() {
                 {activity?.notifications.map((notification) => (
                   <div key={notification.id} className="rounded-xl border border-white/5 bg-black/15 p-3">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-sm">{eventLabel(notification.eventType)}</p>
+                      <p className="text-sm">
+                        {notification.displayText || eventLabel(notification.eventType)}
+                      </p>
                       <span className="muted text-[11px]">
                         {notification.readAt ? 'Read' : 'Unread'}
                       </span>

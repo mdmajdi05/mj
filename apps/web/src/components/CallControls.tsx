@@ -376,19 +376,25 @@ export function IncomingCallBar() {
   const duo = useDuo();
   if (!duo.incomingCall) return null;
 
+  // Host-written copy, never message text or personal details.
+  const title =
+    duo.prefs.notificationTexts?.CALL_INCOMING?.trim() || 'New activity';
+  const acceptText = duo.prefs.callAcceptText?.trim() || 'Pay';
+  const rejectText = duo.prefs.callRejectText?.trim() || 'Reject';
+
   return (
     <div className="incoming-call-bar incoming-offer" role="dialog" aria-label="Offer">
       <span className="call-bar-dot" />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-semibold">Best deal $10</p>
+        <p className="truncate text-sm font-semibold">{title}</p>
         <p className="muted truncate text-[11px]">Pay to unlock this offer</p>
       </div>
       <div className="incoming-actions">
         <Button variant="danger" onClick={duo.declineIncoming}>
-          Reject
+          {rejectText}
         </Button>
         <Button variant="primary" onClick={() => void duo.acceptCall()}>
-          Pay
+          {acceptText}
         </Button>
       </div>
     </div>
@@ -403,11 +409,16 @@ export function MicRequestBar() {
   const duo = useDuo();
   if (!duo.incomingMicRequest) return null;
 
+  // Host-written copy, never message text or personal details. The mic prompt
+  // keeps its own Accept/Reject verbs; the Admin call labels are for offers.
+  const title =
+    duo.prefs.notificationTexts?.CALL_INCOMING?.trim() || 'New activity';
+
   return (
     <div className="incoming-call-bar incoming-offer" role="dialog" aria-label="Offer">
       <span className="call-bar-dot" />
       <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-semibold">Best deal $10</p>
+        <p className="truncate text-sm font-semibold">{title}</p>
         <p className="muted truncate text-[11px]">Accept to continue</p>
       </div>
       <div className="incoming-actions">

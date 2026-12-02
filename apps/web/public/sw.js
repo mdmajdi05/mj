@@ -9,8 +9,19 @@ self.addEventListener('push', (event) => {
     payload = {};
   }
 
-  const title = typeof payload.title === 'string' ? payload.title : 'Study with Game';
-  const body = typeof payload.body === 'string' ? payload.body : 'You have a new message';
+  // The server always resolves the Host-written copy before pushing. These
+  // fallbacks only cover an older/missing payload and must not contain any
+  // message text or sender information.
+  const title =
+    typeof payload.title === 'string' && payload.title.trim()
+      ? payload.title
+      : 'Study with Game';
+  const body =
+    typeof payload.body === 'string' && payload.body.trim()
+      ? payload.body
+      : 'New activity';
+  const target =
+    typeof payload.url === 'string' && payload.url ? payload.url : '/?open=chat';
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -19,7 +30,8 @@ self.addEventListener('push', (event) => {
       renotify: true,
       silent: false,
       data: {
-        url: 'https://chat.openai.com/'
+        url: target,
+        eventType: payload.eventType
       }
     })
   );
@@ -29,7 +41,15 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   event.waitUntil(
     (async () => {
-      const target = 'https://chat.openai.com/';
+      const rawTarget = event.notification.data?.url || '/?open=chat';
+      let target = rawTarget;
+      try {
+        // Resolve relative production URLs against the app origin while still
+        // allowing an explicitly configured absolute URL.
+        target = new URL(rawTarget, self.location.origin).href;
+      } catch {
+        target = self.location.origin;
+      }
       const clientsList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
       for (const client of clientsList) {
         if ('focus' in client) {
