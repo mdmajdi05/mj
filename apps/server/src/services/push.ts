@@ -16,6 +16,24 @@ if (pub && priv) {
   );
 }
 
+export type PushDeliveryResult = {
+  /** VAPID credentials exist on the server. */
+  configured: boolean;
+  /** The Host's master switch is on. */
+  globalEnabled: boolean;
+  /** The account may receive chat/push notifications. */
+  allowed: boolean;
+  /** The account enabled browser notifications in Settings. */
+  browserEnabled: boolean;
+  /** Stored devices/subscriptions for this account. */
+  subscriptions: number;
+  sent: number;
+  failed: number;
+  /** Expired subscriptions removed after a 404/410 from the push service. */
+  removed: number;
+  reason?: string;
+};
+
 /**
  * Background Web Push for one account.
  *
@@ -28,13 +46,30 @@ if (pub && priv) {
  *
  * The payload intentionally contains no message text, sender name or
  * attachment name. The title/body come from the Host's notification copy.
+ *
+ * The returned diagnostics let the Admin panel explain why a test notification
+ * did or did not reach a device, instead of silently doing nothing.
  */
 export async function sendGenericPush(
   userId: string,
   eventType?: string,
   copy?: { title: string; body: string }
-) {
-  if (!pub || !priv) return;
+): Promise<PushDeliveryResult> {
+  const result: PushDeliveryResult = {
+    configured: Boolean(pub && priv),
+    globalEnabled: true,
+    allowed: true,
+    browserEnabled: false,
+    subscriptions: 0,
+    sent: 0,
+    failed: 0,
+    removed: 0
+  };
+
+  if (!pub || !priv) {
+    result.reason = 'push-not-configured';
+    return result;
+  }
 
   const [globalEnabled, access, preference] = await Promise.all([
     isGlobalNotificationsEnabled(),
@@ -51,15 +86,35 @@ export async function sendGenericPush(
   ]);
 
   // Admin-wide switch wins over everything else.
-  if (!globalEnabled) return;
+  if (!globalEnabled) {
+    result.globalEnabled = false;
+    result.reason = 'notifications-disabled';
+    return result;
+  }
   // Host grant must allow notifications; butterfly, sound and Chrome push each
   // have their own user-controlled switch.
-  if (access?.chatNotifications === false) return;
-  if (access?.adminPushNotifications === false) return;
-  if (!preference?.browser) return;
+  if (access?.chatNotifications === false) {
+    result.allowed = false;
+    result.reason = 'chat-notifications-disabled';
+    return result;
+  }
+  if (access?.adminPushNotifications === false) {
+    result.allowed = false;
+    result.reason = 'push-disabled-for-account';
+    return result;
+  }
+  if (!preference?.browser) {
+    result.reason = 'browser-notifications-off';
+    return result;
+  }
+  result.browserEnabled = true;
 
   const subscriptions = await prisma.pushSubscription.findMany({ where: { userId } });
-  if (!subscriptions.length) return;
+  result.subscriptions = subscriptions.length;
+  if (!subscriptions.length) {
+    result.reason = 'no-subscriptions';
+    return result;
+  }
 
   const resolved = copy ?? (await getNotificationCopy(eventType));
   const payload = JSON.stringify({
@@ -67,7 +122,9 @@ export async function sendGenericPush(
     body: resolved.body,
     eventType: eventType || 'ACTIVITY',
     tag: `study-with-game-${eventType || 'ACTIVITY'}`,
-    url: '/?open=chat'
+    // A notification click opens the Study (ChatGPT) screen, never private
+    // Chat. The app also accepts the legacy `open=chat` value.
+    url: '/?open=study'
   });
 
   await Promise.all(
@@ -81,15 +138,23 @@ export async function sendGenericPush(
           payload,
           { TTL: 3600, urgency: 'high' }
         );
+        result.sent += 1;
       } catch (error: any) {
         if (error?.statusCode === 404 || error?.statusCode === 410) {
           await prisma.pushSubscription
             .delete({ where: { id: subscription.id } })
             .catch(() => {});
+          result.removed += 1;
         } else {
+          result.failed += 1;
           console.error('Web Push delivery failed', error?.message || error);
         }
       }
     })
   );
+
+  if (!result.sent && !result.failed && result.removed) {
+    result.reason = 'expired-subscriptions-removed';
+  }
+  return result;
 }

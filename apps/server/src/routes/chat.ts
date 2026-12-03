@@ -26,8 +26,10 @@ import {
 } from '../services/conversations';
 import { contactsFor, pairFor, peerFor, selectPeer } from '../services/peer';
 import { notifyUser, emitToUser } from '../services/notifier';
+import { sendGenericPush } from '../services/push';
 import { onlineUserIds } from '../services/presence';
 import {
+  getNotificationCopy,
   getNotificationFeatureState,
   getNotificationTexts,
   isGlobalNotificationsEnabled,
@@ -2555,12 +2557,15 @@ chatRouter.post(
       nextState = { ...nextState, enabled: updated.enabled, updatedAt: updated.updatedAt };
     }
     if (copyChanged) {
-      nextState = await setNotificationCopies({
-        notificationTexts: parsed.data.notificationTexts,
-        callAcceptText: parsed.data.callAcceptText,
-        callRejectText: parsed.data.callRejectText,
-        updatedBy: req.user!.id
-      });
+      nextState = {
+        ...nextState,
+        ...(await setNotificationCopies({
+          notificationTexts: parsed.data.notificationTexts,
+          callAcceptText: parsed.data.callAcceptText,
+          callRejectText: parsed.data.callRejectText,
+          updatedBy: req.user!.id
+        }))
+      };
     }
 
     await audit(req.user!.id, 'UPDATE_NOTIFICATION_SETTING', undefined, {
@@ -2590,6 +2595,39 @@ chatRouter.post(
     }
 
     res.json(nextState);
+  })
+);
+
+/**
+ * Sends a real test notification through the same gates as a chat message.
+ * The response reports exactly why delivery was skipped (no VAPID keys, no
+ * subscription, browser notifications off, etc.) so the Host can fix it.
+ */
+chatRouter.post(
+  '/admin/notification-test',
+  requireHost,
+  asyncHandler(async (req: AuthRequest, res) => {
+    if (!(await isGlobalNotificationsEnabled())) {
+      throw new HttpError(
+        403,
+        'Notifications are disabled for everyone. Enable them before sending a test.'
+      );
+    }
+
+    const copy = await getNotificationCopy('ACTIVITY');
+    const delivery = await sendGenericPush(req.user!.id, 'ACTIVITY', copy);
+
+    // Mirror the real in-page path so an open tab also shows the exact copy.
+    emitToUser(req.user!.id, 'notification:butterfly', {
+      id: `test-${Date.now()}`,
+      eventType: 'ACTIVITY',
+      createdAt: new Date(),
+      title: copy.title,
+      body: copy.body,
+      displayText: copy.body
+    });
+
+    res.json({ ok: true, copy, delivery });
   })
 );
 

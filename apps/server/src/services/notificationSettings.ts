@@ -6,6 +6,8 @@ export const NOTIFICATION_SETTING_ID = 'global';
 export type NotificationFeatureState = {
   enabled: boolean;
   pushConfigured: boolean;
+  /** Number of registered browser/device push subscriptions. */
+  pushSubscriptions: number;
   updatedAt: Date | null;
   /** Admin-configurable push notification copy per event type. */
   notificationTexts?: Record<string, string> | null;
@@ -95,12 +97,16 @@ export async function isGlobalNotificationsEnabled(): Promise<boolean> {
 }
 
 export async function getNotificationFeatureState(): Promise<NotificationFeatureState> {
-  const row = await prisma.notificationSetting
-    .findUnique({ where: { id: NOTIFICATION_SETTING_ID } })
-    .catch(() => null);
+  const [row, pushSubscriptions] = await Promise.all([
+    prisma.notificationSetting
+      .findUnique({ where: { id: NOTIFICATION_SETTING_ID } })
+      .catch(() => null),
+    prisma.pushSubscription.count().catch(() => 0)
+  ]);
   return {
     enabled: row?.enabled ?? true,
     pushConfigured: isPushConfigured(),
+    pushSubscriptions,
     updatedAt: row?.updatedAt ?? null,
     notificationTexts: await getNotificationTexts(),
     callAcceptText: cleanText(

@@ -412,7 +412,7 @@ export function useDuoApp() {
       body,
       tag: 'study-with-game',
       silent: true,
-      data: { url: '/?open=chat' }
+      data: { url: '/?open=study' }
     };
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker
@@ -1013,11 +1013,16 @@ export function useDuoApp() {
     };
   }, [applyBrowserConsent, user?.id, setScreen]);
 
-  /** Notification clicks open `/?open=chat`; route to Chat or the unlock code. */
+  /**
+   * Notification clicks open the Study (ChatGPT) screen. This deliberately
+   * never routes a Guest into private Chat; Chat still requires the promo code.
+   * The older `open=chat` value stays supported for already-delivered pushes.
+   */
   useEffect(() => {
     if (!user || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('open') !== 'chat') return;
+    const open = params.get('open');
+    if (open !== 'chat' && open !== 'study') return;
     params.delete('open');
     const query = params.toString();
     window.history.replaceState(
@@ -1028,6 +1033,22 @@ export function useDuoApp() {
     // The push notification click opens the ChatGPT screen, not the in-app chat.
     setScreen('STUDY');
   }, [user?.id, user?.role, setScreen]);
+
+  /**
+   * Defence in depth for the promo gate: even if a future link or socket
+   * handler tries to switch a Guest to Chat, the private screen is refused
+   * until this browser session has validated the promo code.
+   */
+  useEffect(() => {
+    if (!user) return;
+    if (
+      user.role !== 'HOST' &&
+      screen === 'CHAT' &&
+      !chatUnlockedRef.current
+    ) {
+      setScreen('PROMO');
+    }
+  }, [screen, user, chatSessionUnlocked, setScreen]);
 
   useEffect(() => {
     if (!user) return;
@@ -1769,6 +1790,8 @@ export function useDuoApp() {
         if (!Object.keys(patch).length) return;
         setPrefs((current) => ({ ...current, ...patch }));
         prefsRef.current = { ...prefsRef.current, ...patch };
+        // Refresh stored rows so the bell and Admin feed use the new copy too.
+        void loadNotifications().catch(() => undefined);
       }
     );
 
@@ -2154,30 +2177,9 @@ export function useDuoApp() {
         onSnapshot?: (snapshot: UploadSnapshot) => void;
       }
     ) => {
-      const mime = file.type || '';
-      const kind = mime.startsWith('image/')
-        ? 'IMAGE'
-        : mime.startsWith('video/')
-          ? 'VIDEO'
-          : mime.startsWith('audio/')
-            ? 'AUDIO'
-            : 'FILE';
-      // All kinds share the Host-managed ceiling fetched at runtime. Until it
-      // arrives (bytes === 0) the server remains the only validator.
-      if (uploadLimit.bytes > 0 && file.size > uploadLimit.bytes) {
-        const label =
-          kind === 'VIDEO'
-            ? 'Videos'
-            : kind === 'IMAGE'
-              ? 'Images'
-              : kind === 'AUDIO'
-                ? 'Voice messages'
-                : 'Files';
-        showError(
-          `${label} must be ${formatUploadLimitFromMb(uploadLimit.mb)} or smaller.`
-        );
-        return false;
-      }
+      // The server is the single authority for the optional Host cap. Keeping
+      // the check there avoids a stale client value blocking an upload that
+      // the server would accept (0 means Unlimited).
       if (!chatUnlockedRef.current) {
         showError('Attachment could not be sent.');
         return false;
@@ -2229,7 +2231,7 @@ export function useDuoApp() {
         return false;
       }
     },
-    [showError, uploadLimit]
+    [showError]
   );
 
   /** Explicitly removes an in-progress chunked session (cancel/remove tray). */

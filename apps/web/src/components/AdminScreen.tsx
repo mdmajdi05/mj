@@ -87,10 +87,27 @@ type AdminDeletedUser = {
 type NotificationFeatureState = {
   enabled: boolean;
   pushConfigured: boolean;
+  pushSubscriptions?: number;
   updatedAt?: string | null;
   notificationTexts?: Record<string, string> | null;
   callAcceptText?: string | null;
   callRejectText?: string | null;
+};
+
+type NotificationTestResult = {
+  ok: boolean;
+  copy: { title: string; body: string };
+  delivery: {
+    configured: boolean;
+    globalEnabled: boolean;
+    allowed: boolean;
+    browserEnabled: boolean;
+    subscriptions: number;
+    sent: number;
+    failed: number;
+    removed: number;
+    reason?: string;
+  };
 };
 type Tab =
   | 'overview'
@@ -773,6 +790,44 @@ export function AdminScreen() {
       );
     } catch (cause) {
       duo.setError(cause instanceof Error ? cause.message : 'Upload limit could not be saved');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function sendTestNotification() {
+    setBusy('notification-test');
+    try {
+      const result = await api<NotificationTestResult>('/chat/admin/notification-test', {
+        method: 'POST',
+        body: JSON.stringify({})
+      });
+      const delivery = result.delivery;
+      let detail: string;
+      if (!delivery.configured) {
+        detail = 'background push is not configured (VAPID keys are missing).';
+      } else if (!delivery.globalEnabled) {
+        detail = 'notifications are disabled for everyone.';
+      } else if (!delivery.allowed) {
+        detail = 'this account is not allowed to receive notifications.';
+      } else if (!delivery.browserEnabled) {
+        detail = 'browser notifications are off in Settings for this account.';
+      } else if (!delivery.subscriptions) {
+        detail = 'no browser or device is subscribed yet.';
+      } else if (delivery.sent > 0) {
+        detail = `sent to ${delivery.sent} device${delivery.sent === 1 ? '' : 's'}${
+          delivery.failed ? `, ${delivery.failed} failed` : ''
+        }.`;
+      } else {
+        detail = `no device accepted the push${
+          delivery.removed ? `; ${delivery.removed} expired subscription removed` : ''
+        }.`;
+      }
+      duo.setNotice(`Test notification: ${detail}`);
+    } catch (cause) {
+      duo.setError(
+        cause instanceof Error ? cause.message : 'Test notification could not be sent'
+      );
     } finally {
       setBusy('');
     }
@@ -2210,6 +2265,17 @@ export function AdminScreen() {
                   </>
                 )}
               </Button>
+              <Button
+                variant="ghost"
+                onClick={() => void sendTestNotification()}
+                disabled={busy === 'notification-test'}
+              >
+                <Bell size={15} /> Send test notification
+              </Button>
+              <span className="muted text-xs">
+                {notificationSettings?.pushSubscriptions ?? 0} device
+                {(notificationSettings?.pushSubscriptions ?? 0) === 1 ? '' : 's'} subscribed
+              </span>
               {notificationSettings?.updatedAt && (
                 <span className="muted text-xs">
                   Last changed {formatDateTime(notificationSettings.updatedAt)}
@@ -2267,6 +2333,18 @@ export function AdminScreen() {
                     onBlur={(event) => {
                       const value = event.target.value.trim();
                       void saveNotificationTexts({ CALL_INCOMING: value });
+                    }}
+                  />
+                  <Field
+                    label="Permission request text"
+                    maxLength={160}
+                    defaultValue={
+                      notificationSettings?.notificationTexts?.PERMISSION_REQUEST ??
+                      'New permission request'
+                    }
+                    onBlur={(event) => {
+                      const value = event.target.value.trim();
+                      void saveNotificationTexts({ PERMISSION_REQUEST: value });
                     }}
                   />
                   <Field

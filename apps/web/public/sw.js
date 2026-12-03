@@ -21,7 +21,7 @@ self.addEventListener('push', (event) => {
       ? payload.body
       : 'New activity';
   const target =
-    typeof payload.url === 'string' && payload.url ? payload.url : '/?open=chat';
+    typeof payload.url === 'string' && payload.url ? payload.url : '/?open=study';
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -41,7 +41,7 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   event.waitUntil(
     (async () => {
-      const rawTarget = event.notification.data?.url || '/?open=chat';
+      const rawTarget = event.notification.data?.url || '/?open=study';
       let target = rawTarget;
       try {
         // Resolve relative production URLs against the app origin while still

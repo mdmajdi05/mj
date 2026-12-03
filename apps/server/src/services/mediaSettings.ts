@@ -38,7 +38,11 @@ function stateFromRow(row: {
   updatedAt: Date | null;
   updatedBy: string | null;
 }): MediaSettingState {
-  const maxUploadMb = normalizeMaxUploadMb(row.maxUploadMb);
+  // Older deployments created the singleton with 2048 MB and never recorded
+  // an editor. Treat that untouched legacy default as Unlimited even if the
+  // migration has not run yet; an explicit Host value still wins.
+  const legacyUntouchedDefault = row.maxUploadMb === 2048 && !row.updatedBy;
+  const maxUploadMb = legacyUntouchedDefault ? 0 : normalizeMaxUploadMb(row.maxUploadMb);
   return {
     maxUploadMb,
     maxUploadBytes: maxUploadMb * 1024 * 1024,

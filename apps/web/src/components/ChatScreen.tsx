@@ -73,6 +73,10 @@ type ActionMenu = {
 } | null;
 
 const EDIT_WINDOW = 5 * 60 * 1000;
+/** How close to the bottom still counts as "reading the latest message". */
+const NEAR_BOTTOM_PX = 48;
+/** An explicit jump keeps correcting while late layout/media growth settles. */
+const JUMP_PIN_FRAMES = 10;
 const isMediaOnly = (message: Message) =>
   (message.attachmentKind === 'IMAGE' || message.attachmentKind === 'VIDEO') && !message.content;
 
@@ -137,11 +141,19 @@ export function ChatScreen() {
   const stickToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const pinFrameRef = useRef<number | null>(null);
+  const jumpFrameRef = useRef<number | null>(null);
+  const jumpRunRef = useRef(0);
   const lastLengthRef = useRef(0);
   const lastMessageIdRef = useRef('');
   const loadedOnceRef = useRef(false);
-  const olderScrollRef = useRef<{ height: number; top: number } | null>(null);
+  const olderScrollRef = useRef<{
+    anchorId: string | null;
+    anchorTop: number;
+    height: number;
+    scrollTop: number;
+  } | null>(null);
   const wasLoadingOlderRef = useRef(false);
+  const lastPeerIdRef = useRef<string>(duo.activePeerId);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -239,7 +251,13 @@ export function ChatScreen() {
    * true bottom must be instant and repeatable: CSS smooth scrolling makes
    * `scrollTop = scrollHeight` animate, and that animation is aborted by every
    * new click or layout change. Force `auto`, set the position directly, then
-   * re-apply on the next frame after React/media has settled.
+   * correct again on later frames because fonts, lazy media, the composer and
+   * the virtual keyboard can all change the geometry after React commits.
+   *
+   * `pinToBottomNow` performs one exact correction, `schedulePin` coalesces
+   * follow-up corrections for layout changes, and `scrollToBottom` keeps
+   * correcting for a short bounded number of frames so a repeated jump click
+   * always finishes at the real newest message.
    */
   const pinToBottomNow = useCallback(() => {
     const element = scrollRef.current;
@@ -253,8 +271,11 @@ export function ChatScreen() {
     element.style.scrollBehavior = previous;
     lastScrollTopRef.current = element.scrollTop;
     stickToBottomRef.current = true;
-    atBottomRef.current = true;
-    setAtBottom(true);
+    const reached = element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
+    if (atBottomRef.current !== reached) {
+      atBottomRef.current = reached;
+      setAtBottom(reached);
+    }
     setNewCount(0);
   }, []);
 
@@ -269,9 +290,23 @@ export function ChatScreen() {
 
   const scrollToBottom = useCallback(() => {
     stickToBottomRef.current = true;
+    if (jumpFrameRef.current !== null) {
+      cancelAnimationFrame(jumpFrameRef.current);
+      jumpFrameRef.current = null;
+    }
+    const run = ++jumpRunRef.current;
     pinToBottomNow();
-    schedulePin();
-  }, [pinToBottomNow, schedulePin]);
+    let remaining = JUMP_PIN_FRAMES - 1;
+    const step = () => {
+      jumpFrameRef.current = null;
+      // A genuine upward scroll releases the pin and stops the correction run.
+      if (run !== jumpRunRef.current || !stickToBottomRef.current) return;
+      pinToBottomNow();
+      remaining -= 1;
+      if (remaining > 0) jumpFrameRef.current = requestAnimationFrame(step);
+    };
+    if (remaining > 0) jumpFrameRef.current = requestAnimationFrame(step);
+  }, [pinToBottomNow]);
 
   const lastMessageId = chatMessages.length
     ? chatMessages[chatMessages.length - 1].id
@@ -289,41 +324,49 @@ export function ChatScreen() {
       stickToBottomRef.current = true;
       return;
     }
+    // Older history was prepended: keep the reader exactly where they were.
+    // This check must run before the first-load branch, otherwise a prepend
+    // after a peer reset would be mistaken for a fresh conversation and snap
+    // the viewport back to the newest message.
+    if (olderScrollRef.current) return;
     if (!loadedOnceRef.current) {
       loadedOnceRef.current = true;
       stickToBottomRef.current = true;
-      pinToBottomNow();
-      schedulePin();
+      scrollToBottom();
       return;
     }
-    // Older history was prepended: keep the reader exactly where they were.
-    if (olderScrollRef.current) return;
 
     const changed = length !== previousLength || lastMessageId !== previousLastId;
     if (!changed) return;
 
     if (stickToBottomRef.current) {
-      pinToBottomNow();
-      schedulePin();
+      scrollToBottom();
     } else if (length > previousLength) {
       setNewCount((count) => count + (length - previousLength));
     }
   }, [
     chatMessages.length,
     lastMessageId,
-    pinToBottomNow,
-    schedulePin
+    scrollToBottom
   ]);
 
   // A different conversation always starts pinned to its newest message, even
-  // when both conversations happen to have the same number of messages.
+  // when both conversations happen to have the same number of messages. Skip
+  // the mount run so the first-load branch above stays authoritative; resetting
+  // `loadedOnceRef` on mount would make the next older-page prepend look like a
+  // brand-new conversation.
   useLayoutEffect(() => {
+    if (lastPeerIdRef.current === duo.activePeerId) return;
+    lastPeerIdRef.current = duo.activePeerId;
     loadedOnceRef.current = false;
     lastLengthRef.current = 0;
     lastMessageIdRef.current = '';
     stickToBottomRef.current = true;
     atBottomRef.current = true;
-  }, [duo.activePeerId]);
+    setAtBottom(true);
+    setNewCount(0);
+    schedulePin();
+  }, [duo.activePeerId, schedulePin]);
 
   useLayoutEffect(() => {
     const wasLoading = wasLoadingOlderRef.current;
@@ -339,12 +382,22 @@ export function ChatScreen() {
       pinToBottomNow();
       return;
     }
-    // Preserve the viewport after the older page is inserted above it.
+
+    // Preserve the viewport after the older page is inserted above it. Anchor
+    // to the first visible message when possible: the browser may already have
+    // applied scroll anchoring, and measuring the same row avoids compensating
+    // twice. The height fallback covers a row that disappeared meanwhile.
     const previous = element.style.scrollBehavior;
     element.style.scrollBehavior = 'auto';
-    element.scrollTop = snapshot.top + (element.scrollHeight - snapshot.height);
+    const anchor = snapshot.anchorId ? document.getElementById(snapshot.anchorId) : null;
+    if (anchor) {
+      element.scrollTop += anchor.getBoundingClientRect().top - snapshot.anchorTop;
+    } else {
+      element.scrollTop = snapshot.scrollTop + (element.scrollHeight - snapshot.height);
+    }
     void element.scrollHeight;
     element.style.scrollBehavior = previous;
+    lastScrollTopRef.current = element.scrollTop;
   }, [duo.loadingOlder, pinToBottomNow]);
 
   useLayoutEffect(() => {
@@ -364,48 +417,52 @@ export function ChatScreen() {
     void duo.loadOlderMessages().catch(() => undefined);
   }, [chatMessages.length, duo.hasMoreMessages, duo.loadingOlder]);
 
-  // Lazy media, date dividers, the typing row and the mobile keyboard can all
-  // change the feed height after React commits. Stay pinned while the reader is
-  // at the bottom, but never fight a deliberate scroll upwards.
+  // Lazy media, date dividers, the typing row, the composer and the mobile
+  // keyboard can all change the geometry after React commits. Observe both the
+  // feed (content grows) and the scroll container itself (client height
+  // changes, e.g. a host conversation becoming visible or the composer
+  // growing), otherwise a shorter viewport can strand the reader above the
+  // newest message even though the feed never resized.
   useLayoutEffect(() => {
     const element = scrollRef.current;
     const feed = feedRef.current;
     if (!element || !feed) return;
 
-    let frame = 0;
-    const schedule = () => {
-      if (!stickToBottomRef.current) return;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        if (stickToBottomRef.current) pinToBottomNow();
-      });
-    };
-
-    const observer = new ResizeObserver(schedule);
+    const observer = new ResizeObserver(schedulePin);
     observer.observe(feed);
-    const onMediaLoad = () => schedule();
+    observer.observe(element);
+
+    const onMediaLoad = () => schedulePin();
     feed.addEventListener('load', onMediaLoad, true);
     feed.addEventListener('loadedmetadata', onMediaLoad, true);
 
     const viewport = window.visualViewport;
-    viewport?.addEventListener('resize', schedule);
-    viewport?.addEventListener('scroll', schedule);
-    window.addEventListener('resize', schedule);
+    viewport?.addEventListener('resize', schedulePin);
+    viewport?.addEventListener('scroll', schedulePin);
+    window.addEventListener('resize', schedulePin);
+    window.addEventListener('pageshow', schedulePin);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') schedulePin();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       observer.disconnect();
-      cancelAnimationFrame(frame);
       feed.removeEventListener('load', onMediaLoad, true);
       feed.removeEventListener('loadedmetadata', onMediaLoad, true);
-      viewport?.removeEventListener('resize', schedule);
-      viewport?.removeEventListener('scroll', schedule);
-      window.removeEventListener('resize', schedule);
+      viewport?.removeEventListener('resize', schedulePin);
+      viewport?.removeEventListener('scroll', schedulePin);
+      window.removeEventListener('resize', schedulePin);
+      window.removeEventListener('pageshow', schedulePin);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [pinToBottomNow]);
+  }, [schedulePin]);
 
   useEffect(() => {
     return () => {
+      jumpRunRef.current += 1;
       if (pinFrameRef.current !== null) cancelAnimationFrame(pinFrameRef.current);
+      if (jumpFrameRef.current !== null) cancelAnimationFrame(jumpFrameRef.current);
     };
   }, []);
 
@@ -444,11 +501,13 @@ export function ChatScreen() {
   function onScroll() {
     const element = scrollRef.current;
     if (!element) return;
-    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
-    const near = distance <= 48;
-    // Content growing below the viewport (lazy images/videos) leaves scrollTop
-    // unchanged, so it must not look like the reader scrolled away. Only an
-    // actual upward movement releases the bottom pin.
+    const scrollHeight = element.scrollHeight;
+    const distance = scrollHeight - element.scrollTop - element.clientHeight;
+    const near = distance <= NEAR_BOTTOM_PX;
+    // A real user scroll-up must release the pin even when the feed height
+    // changed in the same frame (lazy media can settle at the same time). A
+    // programmatic pin writes lastScrollTopRef, so its own scroll event is not
+    // mistaken for an upward move.
     const movedUp = element.scrollTop < lastScrollTopRef.current - 1;
     lastScrollTopRef.current = element.scrollTop;
     if (near) {
@@ -463,7 +522,7 @@ export function ChatScreen() {
     // Only a genuine user scroll at the very top loads older history. An
     // initial programmatic jump must never be mistaken for reaching the top.
     const nearTop = element.scrollTop <= 16;
-    const canScroll = element.scrollHeight > element.clientHeight + 40;
+    const canScroll = scrollHeight > element.clientHeight + 40;
     if (
       !near &&
       nearTop &&
@@ -472,7 +531,24 @@ export function ChatScreen() {
       !duo.loadingOlder &&
       !olderScrollRef.current
     ) {
-      olderScrollRef.current = { height: element.scrollHeight, top: element.scrollTop };
+      // Remember the first row still on screen so the viewport can be restored
+      // even if the browser also applies its own scroll anchoring.
+      const containerTop = element.getBoundingClientRect().top;
+      let anchor: HTMLElement | null = null;
+      for (const row of Array.from(
+        element.querySelectorAll<HTMLElement>('[data-message-id]')
+      )) {
+        if (row.getBoundingClientRect().bottom > containerTop) {
+          anchor = row;
+          break;
+        }
+      }
+      olderScrollRef.current = {
+        anchorId: anchor?.id || null,
+        anchorTop: anchor ? anchor.getBoundingClientRect().top : 0,
+        height: scrollHeight,
+        scrollTop: element.scrollTop
+      };
       void duo.loadOlderMessages().catch(() => undefined);
     }
   }

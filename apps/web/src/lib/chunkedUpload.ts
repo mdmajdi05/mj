@@ -43,6 +43,12 @@ type UploadStatus = UploadSession & {
 
 const STORAGE_PREFIX = 'duo.media.upload.';
 const MAX_ATTEMPTS = 6;
+// Start below common 8 MB proxy limits. If a proxy still rejects a chunk, the
+// upload restarts with half the size, down to 64 KB, instead of failing.
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
+const MIN_CHUNK_BYTES = 64 * 1024;
+const MAX_ADAPTIVE_RESTARTS = 4;
+const CHUNK_TIMEOUT_MS = 2 * 60 * 1000;
 const memorySessions = new Map<string, UploadSession>();
 
 export class ResumableUploadError extends Error {
@@ -77,6 +83,11 @@ function isMissingSession(error: unknown) {
     error instanceof ResumableUploadError &&
     (error.status === 404 || error.status === 410)
   );
+}
+
+/** A proxy/body-size rejection is retried with smaller chunks. */
+function isPayloadTooLarge(error: unknown) {
+  return error instanceof ResumableUploadError && error.status === 413;
 }
 
 function readSession(file: File): UploadSession | null {
@@ -140,7 +151,10 @@ function sessionFromStatus(status: UploadStatus): UploadSession {
   };
 }
 
-async function initiateUpload(file: File): Promise<UploadSession> {
+async function initiateUpload(
+  file: File,
+  chunkSize = DEFAULT_CHUNK_BYTES
+): Promise<UploadSession> {
   const response = await fetch(`${API}/api/chat/media/uploads`, {
     method: 'POST',
     credentials: 'include',
@@ -149,7 +163,7 @@ async function initiateUpload(file: File): Promise<UploadSession> {
       fileName: file.name || 'attachment',
       mimeType: file.type || 'application/octet-stream',
       size: file.size,
-      chunkSize: 8 * 1024 * 1024
+      chunkSize
     })
   });
   const data = await parseJson(response);
@@ -246,6 +260,8 @@ function sendChunk(params: {
       'PUT',
       `${API}/api/chat/media/uploads/${uploadId}/chunks/${index}`
     );
+    // A stalled mobile connection must fail and resume, not hang forever.
+    request.timeout = CHUNK_TIMEOUT_MS;
     request.withCredentials = true;
     request.setRequestHeader('Content-Type', 'application/octet-stream');
     if (hash) request.setRequestHeader('X-Chunk-Sha256', hash);
@@ -343,6 +359,8 @@ export async function uploadMediaResumable(
   const { uploadId, signal, onProgress, onSnapshot } = options;
   if (!file.size) throw new Error('Choose a file or a photo to send');
 
+  let chunkSize = DEFAULT_CHUNK_BYTES;
+  let adaptiveRestarts = 0;
   let session: UploadSession | null = null;
   if (uploadId) {
     try {
@@ -383,7 +401,7 @@ export async function uploadMediaResumable(
     }
   }
   if (!session) {
-    session = await initiateUpload(file);
+    session = await initiateUpload(file, chunkSize);
     saveSession(file, session);
   }
 
@@ -457,6 +475,30 @@ export async function uploadMediaResumable(
         } catch (error) {
           if (isAbortError(error) || signal?.aborted) {
             throw new DOMException('Upload cancelled.', 'AbortError');
+          }
+          if (
+            isPayloadTooLarge(error) &&
+            // Only restart while nothing has been accepted yet, so a resume is
+            // never thrown away. A later 413 is retried on the same session.
+            session.receivedBytes === 0 &&
+            adaptiveRestarts < MAX_ADAPTIVE_RESTARTS &&
+            chunkSize > MIN_CHUNK_BYTES
+          ) {
+            adaptiveRestarts += 1;
+            const nextChunkSize = Math.max(
+              MIN_CHUNK_BYTES,
+              Math.floor(chunkSize / 2)
+            );
+            // The proxy rejected this body size. Chunk offsets change with the
+            // size, so drop the empty session and start again smaller.
+            await cancelChunkedUpload(session.uploadId, file);
+            chunkSize = nextChunkSize;
+            session = await initiateUpload(file, chunkSize);
+            saveSession(file, session);
+            currentChunkLoaded = 0;
+            publish();
+            reportProgress();
+            break;
           }
           attempts += 1;
           // The chunk may have reached the server before the socket broke.

@@ -109,6 +109,10 @@ function DuoShell({ hostMode }: { hostMode: boolean }) {
 
       <ButterflyLayer
         ids={duo.butterflies}
+        label={
+          duo.prefs.notificationTexts?.NEW_MESSAGE ||
+          duo.prefs.notificationTexts?.ACTIVITY
+        }
         onOpen={() => duo.navigate('CHAT')}
         onDismiss={duo.dismissButterfly}
       />

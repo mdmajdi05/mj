@@ -2,13 +2,17 @@
 
 export function ButterflyLayer({
   ids,
+  label,
   onOpen,
   onDismiss
 }: {
   ids: string[];
+  /** Host-written notification copy; never message text or sender details. */
+  label?: string;
   onOpen: () => void;
   onDismiss: (id: string) => void;
 }) {
+  const title = label?.trim() || 'New activity';
   return (
     <div className="pointer-events-none fixed inset-0 z-[70] overflow-hidden" aria-live="polite">
       {ids.map((id, index) => (
@@ -23,8 +27,8 @@ export function ButterflyLayer({
             onDismiss(id);
             onOpen();
           }}
-          aria-label="A new private message arrived. Open Chat."
-          title="New message"
+          aria-label={`${title}. Open Chat.`}
+          title={title}
         >
           <svg
             viewBox="0 0 64 56"

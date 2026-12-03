@@ -15,11 +15,18 @@ import { mediaStorageDirectory } from './media-storage';
  */
 
 const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_CHUNK_BYTES = 8 * 1024 * 1024;
-const MIN_CHUNK_BYTES = 1024 * 1024;
+// 4 MB is deliberately below the usual 8 MB proxy/body defaults, so a normal
+// upload never reaches a proxy limit in the first place. The client can ask for
+// a smaller size and the server accepts as little as 64 KB.
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
+const MIN_CHUNK_BYTES = 64 * 1024;
 const MAX_CHUNK_BYTES = 32 * 1024 * 1024;
-/** Refuse pathological chunk counts before creating thousands of files. */
-const MAX_TOTAL_CHUNKS = 4_000_000;
+/**
+ * Refuse pathological chunk counts before creating millions of files. This is
+ * a filesystem safety guard, not a media policy: at the 64 KB minimum it still
+ * allows a 1 TB file, and at the default 4 MB it allows 64 TB.
+ */
+const MAX_TOTAL_CHUNKS = 16_000_000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
