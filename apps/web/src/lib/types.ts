@@ -44,6 +44,12 @@ export type Message = {
   readAt?: string | null;
   deliveredAt?: string | null;
   editedAt?: string | null;
+  /** Locally generated id used to dedupe retries of the offline outbox. */
+  clientId?: string | null;
+  /** Local-only: still waiting to reach the server (not part of the API row). */
+  pending?: boolean;
+  /** Local-only: every automatic retry failed; the user may retry manually. */
+  failed?: boolean;
   destination: MessageDestination;
   attachmentId?: string | null;
   attachmentKind?: string | null;

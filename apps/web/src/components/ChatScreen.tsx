@@ -17,12 +17,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
+  Clock,
   Eye,
   ListChecks,
   MessageCircle,
   MoreVertical,
   Pencil,
   Reply,
+  RotateCw,
   Trash2,
   X
 } from 'lucide-react';
@@ -133,6 +135,8 @@ export function ChatScreen() {
   const [atBottom, setAtBottom] = useState(true);
   const [newCount, setNewCount] = useState(0);
   const [flashId, setFlashId] = useState('');
+  // WhatsApp-style floating date: the day of the oldest row still on screen.
+  const [stickyDay, setStickyDay] = useState('');
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -237,6 +241,13 @@ export function ChatScreen() {
     flush();
     return items;
   }, [chatMessages]);
+
+  useEffect(() => {
+    // The feed may grow above the viewport (older page, restored media) without
+    // a scroll event. Re-evaluate the floating day label after layout settles.
+    const frame = requestAnimationFrame(() => updateStickyDay());
+    return () => cancelAnimationFrame(frame);
+  }, [displayItems, mobileConversationOpen]);
 
   useEffect(() => {
     // Coming back after a refresh or network drop: restore the audio session
@@ -498,9 +509,35 @@ export function ChatScreen() {
     };
   }, []);
 
+  /**
+   * Reads the day divider currently pinned to the top of the viewport. This is
+   * how WhatsApp tells you which date the old messages you are scrolling
+   * through belong to, without hiding the normal in-feed dividers.
+   */
+  function updateStickyDay() {
+    const element = scrollRef.current;
+    if (!element) return;
+    const top = element.getBoundingClientRect().top + 2;
+    const dividers = element.querySelectorAll<HTMLElement>('[data-day-label]');
+    if (!dividers.length) {
+      if (stickyDay) setStickyDay('');
+      return;
+    }
+    let label = dividers[0]?.dataset.dayLabel || '';
+    for (const divider of dividers) {
+      if (divider.getBoundingClientRect().top <= top) {
+        label = divider.dataset.dayLabel || label;
+      } else {
+        break;
+      }
+    }
+    if (label !== stickyDay) setStickyDay(label);
+  }
+
   function onScroll() {
     const element = scrollRef.current;
     if (!element) return;
+    updateStickyDay();
     const scrollHeight = element.scrollHeight;
     const distance = scrollHeight - element.scrollTop - element.clientHeight;
     const near = distance <= NEAR_BOTTOM_PX;
@@ -1169,6 +1206,11 @@ export function ChatScreen() {
 
         <div className="panel chat-panel chat-panel-flat">
           <div className="chat-scroll-wrap">
+            {stickyDay && (
+              <div className="chat-day-sticky" aria-live="polite" aria-atomic="true">
+                <span>{stickyDay}</span>
+              </div>
+            )}
             <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
             <div className="chat-feed" ref={feedRef}>
             {duo.loadingOlder && (
@@ -1185,7 +1227,11 @@ export function ChatScreen() {
               return (
                 <Fragment key={item.key}>
                   {item.dayLabel && (
-                    <div className="chat-day-divider" role="separator">
+                    <div
+                      className="chat-day-divider"
+                      role="separator"
+                      data-day-label={item.dayLabel}
+                    >
                       <span>{item.dayLabel}</span>
                     </div>
                   )}
@@ -1784,7 +1830,9 @@ function MessageRow({
         {last.attachmentSize && last.attachmentKind !== 'IMAGE' ? (
           <span>{formatFileSize(last.attachmentSize)}</span>
         ) : null}
-        {mine && <MessageStatus message={last} otherName={otherName} />}
+        {mine && (
+          <MessageStatus message={last} otherName={otherName} />
+        )}
       </div>
     </div>
   );
@@ -1816,6 +1864,13 @@ function MessageRow({
 }
 
 function MessageStatus({ message, otherName }: { message: Message; otherName: string }) {
+  if (message.readAt) {
+    return (
+      <span className="inline-flex items-center gap-1 opacity-80" title="Waiting to send">
+        <Clock size={11} /> Sending…
+      </span>
+    );
+  }
   if (message.readAt) {
     return (
       <span

@@ -572,6 +572,62 @@ button:disabled {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
 }
 
+/* Floating date pill that follows the message you are reading, like WhatsApp. */
+.chat-day-sticky {
+  position: absolute;
+  top: 0.45rem;
+  left: 50%;
+  z-index: 15;
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: chatDayFade 160ms ease-out;
+}
+
+.chat-day-sticky span {
+  display: inline-block;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(20, 15, 30, 0.82);
+  padding: 0.26rem 0.8rem;
+  color: rgba(238, 242, 255, 0.9);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+}
+
+@keyframes chatDayFade {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+/* Offline outbox: a message that could not be sent yet. */
+.chat-outbox-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(120, 53, 15, 0.4);
+  padding: 0.05rem 0.4rem;
+  color: #fde68a;
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.chat-outbox-retry:hover {
+  background: rgba(146, 64, 14, 0.6);
+}
+
 /* Spinner shown while a previous page of history is loading. */
 .chat-history-loader {
   display: flex;

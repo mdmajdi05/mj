@@ -110,6 +110,11 @@ async function wantsChatNotifications(userId: string) {
   return preference?.chatNotifications ?? true;
 }
 
+/** Prisma raises P2002 when a unique column (here clientId) already exists. */
+function isUniqueConstraintError(error: unknown) {
+  return (error as { code?: string } | null)?.code === 'P2002';
+}
+
 /** Tells every connected client that the Study Assistant content changed. */
 async function broadcastStudyUpdate() {
   const users = await prisma.user.findMany({ select: { id: true } });
@@ -320,7 +325,8 @@ chatRouter.post(
         content: z.string().trim().max(5000).default(''),
         destination: z.nativeEnum(MessageDestination).default(MessageDestination.CHAT),
         replyToId: z.string().min(1).nullish(),
-        attachmentId: z.string().min(1).nullish()
+        attachmentId: z.string().min(1).nullish(),
+        clientId: z.string().trim().max(100).optional()
       })
       .refine((value) => value.content.length > 0 || Boolean(value.attachmentId), {
         message: 'Message is empty'
@@ -330,13 +336,51 @@ chatRouter.post(
 
     const other = await otherUser(req.user!.id);
     const destination = parsed.data.destination;
+    const clientId = parsed.data.clientId || null;
 
     if (destination === MessageDestination.GAME) {
       if (!parsed.data.content) throw new HttpError(400, 'Game messages need text');
-      const message = await prisma.gameMessage.create({
-        data: { senderId: req.user!.id, recipientId: other.id, content: parsed.data.content },
-        include: { sender: { select: { username: true, role: true, displayName: true } } }
-      });
+      const gameInclude = {
+        sender: { select: { username: true, role: true, displayName: true } }
+      };
+      if (clientId) {
+        const existing = await prisma.gameMessage.findUnique({
+          where: { clientId },
+          include: gameInclude
+        });
+        if (existing) {
+          if (existing.senderId !== req.user!.id) {
+            throw new HttpError(409, 'Message already exists');
+          }
+          res.status(200).json(existing);
+          return;
+        }
+      }
+      let message;
+      try {
+        message = await prisma.gameMessage.create({
+          data: {
+            senderId: req.user!.id,
+            recipientId: other.id,
+            content: parsed.data.content,
+            clientId
+          },
+          include: gameInclude
+        });
+      } catch (error) {
+        // A concurrent retry inserted first; return that row without re-notifying.
+        if (clientId && isUniqueConstraintError(error)) {
+          const existing = await prisma.gameMessage.findUnique({
+            where: { clientId },
+            include: gameInclude
+          });
+          if (existing && existing.senderId === req.user!.id) {
+            res.status(200).json(existing);
+            return;
+          }
+        }
+        throw error;
+      }
       for (const id of [req.user!.id, other.id]) emitToUser(id, 'game:message:new', message);
       if (await wantsChatNotifications(other.id)) {
         await notifyUser({
@@ -351,6 +395,35 @@ chatRouter.post(
       }
       res.status(201).json(message);
       return;
+    }
+
+    const messageInclude = {
+      sender: { select: { username: true, role: true, displayName: true } },
+      replyTo: {
+        select: {
+          id: true,
+          content: true,
+          senderId: true,
+          attachmentKind: true,
+          attachmentName: true
+        }
+      }
+    };
+
+    // The outbox replays this endpoint after reconnecting, so a known clientId
+    // returns the stored row with no new emit or notification.
+    if (clientId) {
+      const existing = await prisma.message.findUnique({
+        where: { clientId },
+        include: messageInclude
+      });
+      if (existing) {
+        if (existing.senderId !== req.user!.id) {
+          throw new HttpError(409, 'Message already exists');
+        }
+        res.status(200).json(existing);
+        return;
+      }
     }
 
     const conversation = await getConversationForNewMessage(req.user!.id).catch((error) => {
@@ -399,28 +472,34 @@ chatRouter.post(
       };
     }
 
-    const message = await prisma.message.create({
-      data: {
-        conversationId: conversation.id,
-        senderId: req.user!.id,
-        content: parsed.data.content,
-        destination: MessageDestination.CHAT,
-        replyToId,
-        ...(attachment ?? {})
-      },
-      include: {
-        sender: { select: { username: true, role: true, displayName: true } },
-        replyTo: {
-          select: {
-            id: true,
-            content: true,
-            senderId: true,
-            attachmentKind: true,
-            attachmentName: true
-          }
+    let message;
+    try {
+      message = await prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          senderId: req.user!.id,
+          content: parsed.data.content,
+          destination: MessageDestination.CHAT,
+          replyToId,
+          clientId,
+          ...(attachment ?? {})
+        },
+        include: messageInclude
+      });
+    } catch (error) {
+      // A concurrent retry inserted first; return that row without re-notifying.
+      if (clientId && isUniqueConstraintError(error)) {
+        const existing = await prisma.message.findUnique({
+          where: { clientId },
+          include: messageInclude
+        });
+        if (existing && existing.senderId === req.user!.id) {
+          res.status(200).json(existing);
+          return;
         }
       }
-    });
+      throw error;
+    }
     for (const id of [req.user!.id, other.id]) emitToUser(id, 'message:new', message);
     if (await wantsChatNotifications(other.id)) {
       await notifyUser({

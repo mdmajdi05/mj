@@ -83,6 +83,8 @@ model Conversation {
 }
 model Message {
   id             String            @id @default(cuid())
+  /// Client-generated id so a retried send stays idempotent.
+  clientId       String?           @unique
   conversationId String
   conversation   Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   senderId       String
@@ -166,6 +168,8 @@ model GameSession {
 }
 model GameMessage {
   id          String   @id @default(cuid())
+  /// Client-generated id so a retried send stays idempotent.
+  clientId    String?  @unique
   senderId    String
   sender      User     @relation(fields: [senderId], references: [id])
   recipientId String?

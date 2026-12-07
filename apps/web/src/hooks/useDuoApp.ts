@@ -19,6 +19,19 @@ import {
 } from '@/lib/chunkedUpload';
 import { browserHasGrant, rememberBrowserGrant, replayBrowserGrants } from '@/lib/browserPermissions';
 import { mediaInteractionActive } from '@/lib/mediaGuard';
+import {
+  createClientId,
+  deleteOutbox,
+  listOutbox,
+  patchOutbox,
+  putOutbox,
+  type OutboxMessage
+} from '@/lib/outbox';
+import {
+  clearCachedMessages,
+  loadCachedMessages,
+  saveCachedMessages
+} from '@/lib/chatCache';
 import type {
   AdminActivity,
   AudioOutput,
@@ -98,6 +111,43 @@ function mergeMessageLists(current: Message[], incoming: Message[]): Message[] {
   return merged;
 }
 
+/**
+ * A local row shown while an outbox entry has not been confirmed by the server.
+ * It uses a `local:` id so it can never collide with a real server id.
+ */
+function optimisticMessage(entry: OutboxMessage, userId: string): Message {
+  return {
+    id: `local:${entry.clientId}`,
+    clientId: entry.clientId,
+    content: entry.content,
+    senderId: userId,
+    createdAt: entry.createdAt,
+    destination: entry.destination,
+    attachmentId: entry.attachmentId,
+    replyToId: entry.replyToId,
+    pending: entry.status !== 'failed',
+    failed: entry.status === 'failed'
+  };
+}
+
+/**
+ * Merge a confirmed server row, first dropping the optimistic twin created by
+ * the outbox. The same message can arrive twice (REST response + socket echo),
+ * so reconciliation is keyed by the client-generated id.
+ */
+function reconcileServerMessage(current: Message[], incoming: Message): Message[] {
+  const withoutLocal = incoming.clientId
+    ? current.filter(
+        (message) =>
+          !(
+            message.clientId === incoming.clientId &&
+            (message.pending || message.failed || message.id.startsWith('local:'))
+          )
+      )
+    : current;
+  return mergeMessageLists(withoutLocal, [incoming]);
+}
+
 export function useDuoApp() {
   const [user, setUser] = useState<User | null>(null);
   const [booting, setBooting] = useState(true);
@@ -161,6 +211,10 @@ export function useDuoApp() {
   const messagesRef = useRef<Message[]>([]);
   const hasMoreMessagesRef = useRef(false);
   const loadingOlderRef = useRef(false);
+  const flushingOutboxRef = useRef(false);
+  const outboxRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outboxHydratedRef = useRef(false);
+  const flushOutboxRef = useRef<() => Promise<void>>(async () => {});
   const butterflyIds = useRef(new Set<string>());
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -469,7 +523,8 @@ export function useDuoApp() {
   }, []);
 
   const loadMessages = useCallback(async (options?: { reset?: boolean }) => {
-    if (!userRef.current) return;
+    const current = userRef.current;
+    if (!current) return;
     // Refresh proof: only an in-memory promo unlock may load private messages.
     if (!chatUnlockedRef.current) {
       setMessages([]);
@@ -477,6 +532,20 @@ export function useDuoApp() {
       hasMoreMessagesRef.current = false;
       return;
     }
+    const peerKey = activePeerRef.current || 'default';
+
+    // Hydrate the local cache first. After a refresh the promo gate is still
+    // required, but once unlocked the known conversation appears immediately
+    // and remains readable while the network request is in flight or offline.
+    if (!options?.reset && messagesRef.current.length === 0) {
+      const cached = await loadCachedMessages(current.id, peerKey);
+      if (cached.length && chatUnlockedRef.current && messagesRef.current.length === 0) {
+        const next = mergeMessageLists([], cached);
+        messagesRef.current = next;
+        setMessages(next);
+      }
+    }
+
     // Newest page first; older history is fetched on demand while scrolling up.
     const page = await api<MessagesPage>('/chat/messages?limit=500');
     if (!chatUnlockedRef.current) return;
@@ -499,15 +568,22 @@ export function useDuoApp() {
     );
     const previousHasMore = hasMoreMessagesRef.current;
     const nextHasMore = keepsLoadedHistory ? previousHasMore : page.hasMore;
-    setMessages((previous) => {
-      // Always merge so a socket message that landed while this request was in
-      // flight can never be wiped by the page response.
-      const next = mergeMessageLists(previous, page.messages);
-      messagesRef.current = next;
-      return next;
-    });
+    // Always merge so a socket message that landed while this request was in
+    // flight can never be wiped by the page response.
+    const next = mergeMessageLists(messagesRef.current, page.messages);
+    messagesRef.current = next;
+    setMessages(next);
     setHasMoreMessages(nextHasMore);
     hasMoreMessagesRef.current = nextHasMore;
+    // Cache only confirmed server rows: optimistic/failed outbox entries stay
+    // in the outbox and are replayed after a refresh instead of being frozen.
+    void saveCachedMessages(
+      current.id,
+      peerKey,
+      next.filter(
+        (message) => message.destination === 'CHAT' && !message.pending && !message.failed
+      )
+    );
   }, []);
 
   const loadOlderMessages = useCallback(async () => {
@@ -964,6 +1040,16 @@ export function useDuoApp() {
     return () => {
       alive = false;
     };
+  }, []);
+
+  useEffect(() => {
+    // Production-only app-shell cache. Push enablement registers the same
+    // worker with an API hint; this makes the shell available even before the
+    // user turns notifications on. Never registered in development so a stale
+    // worker cannot shadow hot reloads.
+    if (process.env.NODE_ENV !== 'production') return;
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
   }, []);
 
   useEffect(() => {

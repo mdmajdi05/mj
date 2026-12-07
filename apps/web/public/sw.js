@@ -1,6 +1,100 @@
 /* Background push for private chat. Deliberately generic: no message text,
  * sender name or attachment name is ever shown in the notification. */
 
+/*
+ * App-shell cache. Only public build assets and the HTML shell are cached.
+ * Anything under /api/ (private messages, media, auth) and Socket.io traffic
+ * is always network-only, so a shared device or the Cache Storage inspector can
+ * never reveal chat content.
+ */
+const SHELL_CACHE = 'duo-shell-v1';
+const SHELL_ASSETS = ['/'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(SHELL_CACHE);
+      // A missing/offline asset must not block the worker from activating.
+      await Promise.allSettled(SHELL_ASSETS.map((url) => cache.add(url)));
+      await self.skipWaiting();
+    })()
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((key) => key.startsWith('duo-shell-') && key !== SHELL_CACHE)
+          .map((key) => caches.delete(key))
+      );
+      await self.clients.claim();
+    })()
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
+  // Never touch cross-origin, private API or realtime traffic.
+  if (url.origin !== self.location.origin) return;
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/socket.io/') ||
+    url.pathname.startsWith('/_next/webpack-hmr')
+  ) {
+    return;
+  }
+
+  // Navigations are network-first so a new deployment is picked up at once;
+  // the cached shell is only a fallback when truly offline.
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      (async () => {
+        try {
+          return await fetch(request);
+        } catch {
+          const cached = (await caches.match('/')) || (await caches.match(request));
+          return (
+            cached ||
+            new Response('You are offline.', {
+              status: 503,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+            })
+          );
+        }
+      })()
+    );
+    return;
+  }
+
+  const cacheable =
+    url.pathname.startsWith('/_next/static/') ||
+    /\.(?:css|js|mjs|woff2?|ttf|otf|png|jpe?g|gif|svg|webp|avif|ico)$/i.test(url.pathname);
+  if (!cacheable) return;
+
+  event.respondWith(
+    (async () => {
+      const cached = await caches.match(request);
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response.ok && response.type === 'basic') {
+        const cache = await caches.open(SHELL_CACHE);
+        void cache.put(request, response.clone());
+      }
+      return response;
+    })()
+  );
+});
+
 self.addEventListener('push', (event) => {
   let payload = {};
   try {

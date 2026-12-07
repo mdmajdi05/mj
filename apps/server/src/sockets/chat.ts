@@ -22,7 +22,20 @@ type ChatPayload = {
   destination?: MessageDestination;
   attachment?: { id?: string } | null;
   replyToId?: string | null;
+  /** Client-generated id used to make a retried send idempotent. */
+  clientId?: string;
 };
+
+/** A clientId is optional; anything malformed is simply ignored. */
+function normalizeClientId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= 100 ? trimmed : null;
+}
+
+function isUniqueConstraintError(error: unknown) {
+  return (error as { code?: string } | null)?.code === 'P2002';
+}
 
 const screenAllowed = new Set([
   'HOME',
@@ -84,6 +97,7 @@ export function registerChatSocketHandlers(io: Server, socket: Socket) {
     if (typeof payload?.content !== 'string') return;
     const content = payload.content.trim();
     if (content.length > 5000) return;
+    const clientId = normalizeClientId(payload?.clientId);
 
     const attachmentId =
       typeof payload?.attachment?.id === 'string' ? payload.attachment.id : null;
@@ -130,12 +144,45 @@ export function registerChatSocketHandlers(io: Server, socket: Socket) {
 
     if (destination === MessageDestination.GAME) {
       if (!content) return;
+      const gameInclude = {
+        sender: { select: { username: true, role: true, displayName: true } }
+      };
+      if (clientId) {
+        const existing = await prisma.gameMessage.findUnique({
+          where: { clientId },
+          include: gameInclude
+        });
+        if (existing) {
+          if (existing.senderId !== user.id) {
+            emitError('Message could not be sent');
+            return;
+          }
+          socket.emit('game:message:new', existing);
+          return;
+        }
+      }
       // Emergency message: it is addressed to the Host only. The sender never
       // receives an echo, and no other account can read it.
-      const message = await prisma.gameMessage.create({
-        data: { senderId: user.id, recipientId: other.id, content },
-        include: { sender: { select: { username: true, role: true, displayName: true } } }
-      });
+      let message;
+      try {
+        message = await prisma.gameMessage.create({
+          data: { senderId: user.id, recipientId: other.id, content, clientId },
+          include: gameInclude
+        });
+      } catch (error) {
+        // A concurrent retry won the insert; return that row instead.
+        if (clientId && isUniqueConstraintError(error)) {
+          const existing = await prisma.gameMessage.findUnique({
+            where: { clientId },
+            include: gameInclude
+          });
+          if (existing && existing.senderId === user.id) {
+            socket.emit('game:message:new', existing);
+            return;
+          }
+        }
+        throw error;
+      }
       emitToUser(other.id, 'game:message:new', message);
       if (await wantsChatNotifications(other.id)) {
         await notifyUser({
@@ -149,6 +196,35 @@ export function registerChatSocketHandlers(io: Server, socket: Socket) {
         });
       }
       return;
+    }
+
+    const messageInclude = {
+      sender: { select: { username: true, role: true, displayName: true } },
+      replyTo: {
+        select: {
+          id: true,
+          content: true,
+          senderId: true,
+          attachmentKind: true,
+          attachmentName: true
+        }
+      }
+    };
+
+    // A retried send must not notify again; just echo the stored row to the sender.
+    if (clientId) {
+      const existing = await prisma.message.findUnique({
+        where: { clientId },
+        include: messageInclude
+      });
+      if (existing) {
+        if (existing.senderId !== user.id) {
+          emitError('Message could not be sent');
+          return;
+        }
+        socket.emit('message:new', existing);
+        return;
+      }
     }
 
     let conversation;
@@ -187,29 +263,35 @@ export function registerChatSocketHandlers(io: Server, socket: Socket) {
     }
 
     const delivered = isOnline(other.id);
-    const message = await prisma.message.create({
-      data: {
-        conversationId: conversation.id,
-        senderId: user.id,
-        content,
-        destination: MessageDestination.CHAT,
-        deliveredAt: delivered ? new Date() : null,
-        replyToId,
-        ...(attachment ?? {})
-      },
-      include: {
-        sender: { select: { username: true, role: true, displayName: true } },
-        replyTo: {
-          select: {
-            id: true,
-            content: true,
-            senderId: true,
-            attachmentKind: true,
-            attachmentName: true
-          }
+    let message;
+    try {
+      message = await prisma.message.create({
+        data: {
+          conversationId: conversation.id,
+          senderId: user.id,
+          content,
+          destination: MessageDestination.CHAT,
+          deliveredAt: delivered ? new Date() : null,
+          replyToId,
+          clientId,
+          ...(attachment ?? {})
+        },
+        include: messageInclude
+      });
+    } catch (error) {
+      // A concurrent retry won the insert; echo that row to the sender only.
+      if (clientId && isUniqueConstraintError(error)) {
+        const existing = await prisma.message.findUnique({
+          where: { clientId },
+          include: messageInclude
+        });
+        if (existing && existing.senderId === user.id) {
+          socket.emit('message:new', existing);
+          return;
         }
       }
-    });
+      throw error;
+    }
 
     emitToUser(user.id, 'message:new', message);
     emitToUser(other.id, 'message:new', message);
