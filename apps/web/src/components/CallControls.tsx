@@ -311,6 +311,7 @@ export function CallPanel() {
 
   const isHost = duo.user?.role === 'HOST';
   const name = otherName(duo.user?.role);
+  const reconnectAttempt = duo.callReconnectAttempt;
   const ownStatus = duo.micMutedByPeer ? `Disabled by ${name}` : duo.micOn ? 'Active' : 'Muted';
   const remoteStatus = !duo.remotePermissionOn
     ? 'Disabled by you'
@@ -325,7 +326,13 @@ export function CallPanel() {
         <span>
           {name} mic: {remoteStatus}
         </span>
-        {state === 'RECONNECTING' && <span className="call-panel-status">Reconnecting…</span>}
+        {state === 'RECONNECTING' && (
+          <span className="call-panel-status">
+            {reconnectAttempt && reconnectAttempt > 0
+              ? `Reconnecting… (attempt ${reconnectAttempt})`
+              : 'Reconnecting…'}
+          </span>
+        )}
       </div>
 
       <div className="call-panel-actions">
@@ -363,6 +370,54 @@ export function CallPanel() {
             End
           </button>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Compact global indicator for a call that keeps running while the user is on
+ * another screen. It intentionally shows only the call status: no message
+ * text, names or other content. "Open" returns to the in-call panel on Study.
+ */
+export function OngoingCallBar() {
+  const duo = useDuo();
+  const state = duo.callState;
+  const inCall =
+    state === 'ACTIVE' || state === 'CONNECTING' || state === 'RECONNECTING';
+  // Chat and Study already render the full CallPanel inline.
+  if (!inCall || duo.screen === 'CHAT' || duo.screen === 'STUDY') return null;
+
+  const reconnecting = state !== 'ACTIVE';
+
+  return (
+    <div
+      className={`incoming-call-bar incoming-offer ${
+        reconnecting ? 'call-bar-warn' : ''
+      }`}
+      role="region"
+      aria-label="Ongoing audio call"
+    >
+      <span className="call-bar-dot" aria-hidden="true" />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-semibold">
+          {reconnecting ? 'Reconnecting…' : 'Audio call active'}
+        </p>
+      </div>
+      <div className="incoming-actions">
+        {duo.user?.role === 'HOST' && (
+          <Button variant="danger" onClick={duo.hangup}>
+            End
+          </Button>
+        )}
+        <Button variant="primary" onClick={() => {
+          duo.navigate('STUDY');
+          // Opening from the background is a user gesture, so it is the safest
+          // moment to re-arm playback or re-acquire a suspended microphone.
+          void duo.resumeSessionIfNeeded();
+        }}>
+          Open
+        </Button>
       </div>
     </div>
   );

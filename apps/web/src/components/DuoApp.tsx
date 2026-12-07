@@ -16,7 +16,7 @@ import { PromoScreen } from '@/components/PromoScreen';
 import { RestoreScreen } from '@/components/RestoreScreen';
 import { SettingsScreen } from '@/components/SettingsScreen';
 import { AdminScreen } from '@/components/AdminScreen';
-import { IncomingCallBar, MicRequestBar } from '@/components/CallControls';
+import { IncomingCallBar, MicRequestBar, OngoingCallBar } from '@/components/CallControls';
 import { ButterflyLayer } from '@/components/ButterflyLayer';
 import { Spinner } from '@/components/ui';
 
@@ -106,6 +106,7 @@ function DuoShell({ hostMode }: { hostMode: boolean }) {
 
       <IncomingCallBar />
       <MicRequestBar />
+      <OngoingCallBar />
 
       <ButterflyLayer
         ids={duo.butterflies}

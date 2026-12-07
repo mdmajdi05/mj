@@ -141,6 +141,7 @@ export function useDuoApp() {
   const [callHidden, setCallHidden] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
+  const [callReconnectAttempt, setCallReconnectAttempt] = useState(0);
   const [guestMicConsent, setGuestMicConsentState] = useState(false);
   const [chatSessionUnlocked, setChatSessionUnlocked] = useState(false);
   // The server owns the ceiling. 0 means "not loaded yet"; until the live
@@ -171,6 +172,16 @@ export function useDuoApp() {
   const callHiddenRef = useRef(false);
   const lastOfferAtRef = useRef(0);
   const autoAnsweredRef = useRef('');
+  const signalQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const makingOfferRef = useRef(false);
+  const ignoreOfferRef = useRef(false);
+  const isSettingRemoteAnswerRef = useRef(false);
+  const politeRef = useRef(true);
+  const reconnectAttemptsRef = useRef(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastIceRestartAtRef = useRef(0);
+  const attemptIceRestartRef = useRef<() => void>(() => {});
+  const recoverAudioRef = useRef<() => void>(() => {});
   const typingClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingSentRef = useRef(false);
   const peerTypingClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1076,57 +1087,363 @@ export function useDuoApp() {
   /* WebRTC                                                              */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Signalling is serialised. Offers, answers and ICE candidates can arrive in
+   * any order (especially after a reconnect or an ICE restart), and running two
+   * `setRemoteDescription` calls at once leaves the peer in an unusable state.
+   */
+  const handleSignal = useCallback((payload: any) => {
+    if (!payload?.kind) return;
+    // Never let a late signal from an old call take over the current session.
+    if (payload.callId && callIdRef.current && payload.callId !== callIdRef.current) return;
+    if (payload.callId && !callIdRef.current) {
+      callIdRef.current = payload.callId;
+      setCallId(payload.callId);
+    }
+
+    signalQueueRef.current = signalQueueRef.current
+      .then(async () => {
+        // The call may have ended while this signal waited in the queue.
+        if (payload.callId && payload.callId !== callIdRef.current) return;
+        const peer = pcRef.current;
+        if (!peer) {
+          pendingSignalsRef.current.push(payload);
+          return;
+        }
+        if (payload.kind === 'ice' && !peer.remoteDescription) {
+          pendingSignalsRef.current.push(payload);
+          return;
+        }
+
+        const description = payload.signal as RTCSessionDescriptionInit;
+        if (payload.kind === 'offer') {
+          // Perfect negotiation: on a glare the impolite side keeps its own
+          // offer, while the polite side rolls back and answers. Without this
+          // two ICE restarts at the same time can permanently wedge the call.
+          const readyForOffer =
+            !makingOfferRef.current &&
+            (peer.signalingState === 'stable' || isSettingRemoteAnswerRef.current);
+          const offerCollision = !readyForOffer;
+          ignoreOfferRef.current = !politeRef.current && offerCollision;
+          if (ignoreOfferRef.current) return;
+          if (offerCollision) {
+            await peer.setLocalDescription({ type: 'rollback' });
+          }
+          await peer.setRemoteDescription(description);
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          socketRef.current?.emit('call:signal', {
+            callId: callIdRef.current,
+            kind: 'answer',
+            signal: peer.localDescription ?? answer
+          });
+        } else if (payload.kind === 'answer') {
+          isSettingRemoteAnswerRef.current = true;
+          try {
+            await peer.setRemoteDescription(description);
+          } finally {
+            isSettingRemoteAnswerRef.current = false;
+          }
+        } else if (payload.kind === 'ice') {
+          try {
+            await peer.addIceCandidate(description as RTCIceCandidateInit);
+          } catch (error) {
+            if (!ignoreOfferRef.current) {
+              console.warn('Ignored a stale ICE candidate', error);
+            }
+          }
+        }
+
+        if (peer.remoteDescription) {
+          const queued = pendingSignalsRef.current.splice(0);
+          for (const item of queued) {
+            if (item.kind === 'ice') {
+              await peer.addIceCandidate(item.signal).catch(() => undefined);
+            }
+          }
+        }
+      })
+      .catch((cause) => {
+        console.error('WebRTC signalling error', cause);
+      });
+  }, []);
+
+  const sendOffer = useCallback(async (iceRestart = false) => {
+    const peer = pcRef.current;
+    const id = callIdRef.current;
+    if (!peer || !id || peer.signalingState === 'closed') return;
+    if (makingOfferRef.current) return;
+    const now = Date.now();
+    // A previous offer can be left unanswered when the network drops exactly
+    // during negotiation. After a grace period, roll it back so the reconnect
+    // watchdog can start a fresh negotiation instead of being stuck forever.
+    if (peer.signalingState === 'have-local-offer') {
+      if (!iceRestart || now - lastOfferAtRef.current < 5_000) return;
+      try {
+        await peer.setLocalDescription({ type: 'rollback' });
+      } catch {
+        return;
+      }
+    }
+    if (peer.signalingState !== 'stable') return;
+    // A repeated click or watchdog tick must not create a burst of offers.
+    if (!iceRestart && now - lastOfferAtRef.current < 700) return;
+    makingOfferRef.current = true;
+    try {
+      if (iceRestart) {
+        peer.restartIce();
+        lastIceRestartAtRef.current = now;
+      }
+      const offer = await peer.createOffer({
+        iceRestart,
+        offerToReceiveAudio: true
+      });
+      await peer.setLocalDescription(offer);
+      lastOfferAtRef.current = Date.now();
+      socketRef.current?.emit('call:signal', {
+        callId: id,
+        kind: 'offer',
+        signal: peer.localDescription ?? offer
+      });
+    } catch (cause) {
+      // A signalling-state race is expected during an ICE restart; the
+      // watchdog will retry. Log only genuinely unexpected failures.
+      if ((cause as { name?: string })?.name !== 'InvalidStateError') {
+        console.error('Could not create call offer', cause);
+      }
+    } finally {
+      makingOfferRef.current = false;
+    }
+  }, []);
+
+  /**
+   * One ICE-restart attempt. Both accounts may call this: perfect negotiation
+   * resolves the case where both sides notice the drop at the same time.
+   */
+  const attemptIceRestart = useCallback(async () => {
+    if (!callIdRef.current) return;
+    const peer = pcRef.current;
+    if (!peer || peer.signalingState === 'closed') return;
+    const now = Date.now();
+    if (now - lastIceRestartAtRef.current < 700) return;
+    lastIceRestartAtRef.current = now;
+    if (peer.connectionState !== 'connected') setCallState('RECONNECTING');
+    // Without a signalling channel an offer would only sit in the socket
+    // buffer and arrive stale. The watchdog waits for the reconnect.
+    if (!socketRef.current?.connected) return;
+    // Refresh server-side presence as well, so the other side learns that this
+    // participant is available again even if the P2P path recovers directly.
+    socketRef.current.emit('call:rejoin', { callId: callIdRef.current });
+    await sendOffer(true);
+  }, [sendOffer]);
+
   const attachPeerHandlers = useCallback((peer: RTCPeerConnection) => {
     peer.ontrack = (event) => {
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = event.streams[0];
-        void remoteAudioRef.current.play().catch(() => undefined);
+      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      const audio = remoteAudioRef.current;
+      if (audio) {
+        if (audio.srcObject !== stream) audio.srcObject = stream;
+        audio.muted = callMutedRef.current;
+        // Autoplay can be refused until the user interacts with the page.
+        // `playRemoteAudio` retries on visibility changes and user gestures.
+        void audio.play().catch(() => undefined);
         void privacyOutputRef.current?.();
       }
     };
     peer.onicecandidate = (event) => {
-      if (event.candidate && callIdRef.current) {
-        socketRef.current?.emit('call:signal', {
-          callId: callIdRef.current,
-          kind: 'ice',
-          signal: event.candidate
-        });
-      }
+      if (!event.candidate || !callIdRef.current) return;
+      const candidate =
+        typeof event.candidate.toJSON === 'function'
+          ? event.candidate.toJSON()
+          : event.candidate;
+      socketRef.current?.emit('call:signal', {
+        callId: callIdRef.current,
+        kind: 'ice',
+        signal: candidate
+      });
     };
-    peer.onconnectionstatechange = () => {
-      const state = peer.connectionState;
-      if (state === 'connected') {
-        setCallState('ACTIVE');
-      } else if (state === 'disconnected') {
-        setCallState('RECONNECTING');
-      } else if (state === 'failed') {
-        setCallState('RECONNECTING');
-        if (userRef.current?.role === 'HOST') {
-          peer.restartIce();
-          void peer
-            .createOffer({ iceRestart: true })
-            .then(async (offer) => {
-              await peer.setLocalDescription(offer);
-              socketRef.current?.emit('call:signal', {
-                callId: callIdRef.current,
-                kind: 'offer',
-                signal: offer
-              });
-            })
-            .catch(() => undefined);
-        } else if (callIdRef.current) {
-          socketRef.current?.emit('call:rejoin', { callId: callIdRef.current });
+
+    const refreshConnectionState = () => {
+      const connection = peer.connectionState;
+      const ice = peer.iceConnectionState;
+
+      if (connection === 'connected' || ice === 'connected' || ice === 'completed') {
+        reconnectAttemptsRef.current = 0;
+        setCallReconnectAttempt(0);
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
         }
+        setCallState('ACTIVE');
+        const audio = remoteAudioRef.current;
+        if (audio) void audio.play().catch(() => undefined);
+        return;
+      }
+
+      // `failed` will never recover on its own. Restart immediately.
+      if (connection === 'failed' || ice === 'failed') {
+        if (callIdRef.current) {
+          setCallState('RECONNECTING');
+          void attemptIceRestart();
+        }
+        return;
+      }
+
+      // A short `disconnected` window is common on mobile handovers. Give the
+      // existing path a moment to recover before forcing an ICE restart.
+      if (connection === 'disconnected' || ice === 'disconnected') {
+        if (!callIdRef.current) return;
+        setCallState('RECONNECTING');
+        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = setTimeout(() => {
+          reconnectTimerRef.current = null;
+          const current = pcRef.current;
+          if (!current || current.connectionState === 'connected') return;
+          void attemptIceRestart();
+        }, 1500);
       }
     };
-  }, []);
+
+    peer.onconnectionstatechange = refreshConnectionState;
+    peer.oniceconnectionstatechange = refreshConnectionState;
+    peer.onicecandidateerror = (event) => {
+      // Non-fatal: some candidates fail while others succeed. The watchdog
+      // handles the case where every path fails.
+      console.warn('ICE candidate failed', event.errorCode, event.errorText);
+    };
+  }, [attemptIceRestart]);
+
+  const ensurePeer = useCallback(async () => {
+    const existing = pcRef.current;
+    if (existing && localStreamRef.current) return existing;
+    if (existing && !localStreamRef.current) {
+      existing.close();
+      pcRef.current = null;
+    }
+
+    mediaRequestPendingRef.current = true;
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: 48_000
+        }
+      });
+    } finally {
+      mediaRequestPendingRef.current = false;
+    }
+    rememberBrowserGrant('mic');
+    localStreamRef.current = stream;
+    const tracksEnabled = stream.getAudioTracks().every((track) => track.enabled);
+    micOnRef.current = tracksEnabled;
+    setMicOn(tracksEnabled);
+
+    // The Guest is the polite peer. This is deterministic for both accounts,
+    // so simultaneous reconnects always resolve to the same answerer.
+    politeRef.current = userRef.current?.role === 'GUEST';
+
+    const peer = new RTCPeerConnection({
+      iceServers,
+      iceCandidatePoolSize: 10,
+      bundlePolicy: 'max-bundle'
+    });
+    pcRef.current = peer;
+    stream.getAudioTracks().forEach((track) => {
+      // A headset can disappear or the OS can revoke the microphone while a
+      // call is running. Re-acquire and continue instead of silently going
+      // one-way until the user hangs up.
+      track.onended = () => recoverAudioRef.current();
+      peer.addTrack(track, stream);
+    });
+    attachPeerHandlers(peer);
+
+    // The callee may have received the offer before accepting (or before the
+    // microphone prompt finished). Process it as soon as the peer exists.
+    const pending = pendingSignalsRef.current.splice(0);
+    for (const item of pending) handleSignal(item);
+
+    return peer;
+  }, [attachPeerHandlers, handleSignal]);
+
+  /**
+   * Recovers a microphone that the OS/headset removed in the middle of a call.
+   * The old track is replaced on the existing sender, so the call keeps its
+   * ICE/DTLS session and the remote side hears audio again.
+   */
+  const recoverLocalAudio = useCallback(async () => {
+    if (!callIdRef.current) return;
+    const peer = pcRef.current;
+    if (!peer) {
+      await ensurePeer();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          sampleRate: 48_000
+        }
+      });
+      const [track] = stream.getAudioTracks();
+      if (!track) {
+        stream.getTracks().forEach((item) => item.stop());
+        return;
+      }
+      track.enabled = micOnRef.current;
+      track.onended = () => recoverAudioRef.current();
+      const sender = peer
+        .getSenders()
+        .find((item) => item.track?.kind === 'audio');
+      if (sender) {
+        await sender.replaceTrack(track);
+      } else {
+        peer.addTrack(track, stream);
+      }
+      const previous = localStreamRef.current;
+      previous?.getAudioTracks().forEach((item) => {
+        item.onended = null;
+        item.stop();
+      });
+      localStreamRef.current = stream;
+      rememberBrowserGrant('mic');
+      await sendOffer(true);
+    } catch (cause) {
+      console.error('Could not recover the microphone', cause);
+    }
+  }, [ensurePeer, sendOffer]);
+
+  recoverAudioRef.current = () => {
+    void recoverLocalAudio().catch(() => undefined);
+  };
+  attemptIceRestartRef.current = () => {
+    void attemptIceRestart().catch(() => undefined);
+  };
 
   const closeLocalCall = useCallback(() => {
     pendingSignalsRef.current = [];
     callIdRef.current = '';
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    reconnectAttemptsRef.current = 0;
+    setCallReconnectAttempt(0);
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
+    isSettingRemoteAnswerRef.current = false;
     pcRef.current?.close();
     pcRef.current = null;
-    localStreamRef.current?.getTracks().forEach((track) => track.stop());
+    localStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
     localStreamRef.current = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     setCallState('IDLE');
@@ -1147,96 +1464,6 @@ export function useDuoApp() {
     setMicOn(true);
   }, []);
 
-  const handleSignal = useCallback(
-    async (payload: any) => {
-      try {
-        if (payload.callId) {
-          callIdRef.current = payload.callId;
-          setCallId(payload.callId);
-        }
-        const peer = pcRef.current;
-        if (!peer || (payload.kind === 'ice' && !peer.remoteDescription)) {
-          pendingSignalsRef.current.push(payload);
-          return;
-        }
-        if (payload.kind === 'offer') {
-          await peer.setRemoteDescription(payload.signal);
-          const answer = await peer.createAnswer();
-          await peer.setLocalDescription(answer);
-          socketRef.current?.emit('call:signal', {
-            callId: callIdRef.current,
-            kind: 'answer',
-            signal: answer
-          });
-        } else if (payload.kind === 'answer') {
-          await peer.setRemoteDescription(payload.signal);
-        } else if (payload.kind === 'ice') {
-          await peer.addIceCandidate(payload.signal);
-        }
-
-        if (peer.remoteDescription) {
-          const queued = pendingSignalsRef.current.splice(0);
-          for (const item of queued) {
-            if (item.kind === 'ice') {
-              await peer.addIceCandidate(item.signal).catch(() => undefined);
-            }
-          }
-        }
-      } catch (cause) {
-        console.error('WebRTC signalling error', cause);
-      }
-    },
-    []
-  );
-
-  const ensurePeer = useCallback(async () => {
-    if (pcRef.current && localStreamRef.current) return pcRef.current;
-    mediaRequestPendingRef.current = true;
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true }
-      });
-    } finally {
-      mediaRequestPendingRef.current = false;
-    }
-    rememberBrowserGrant('mic');
-    localStreamRef.current = stream;
-    const tracksEnabled = stream.getAudioTracks().every((track) => track.enabled);
-    micOnRef.current = tracksEnabled;
-    setMicOn(tracksEnabled);
-    const peer = new RTCPeerConnection({
-      iceServers,
-      iceCandidatePoolSize: 10,
-      bundlePolicy: 'max-bundle'
-    });
-    pcRef.current = peer;
-    stream.getTracks().forEach((track) => peer.addTrack(track, stream));
-    attachPeerHandlers(peer);
-    return peer;
-  }, [attachPeerHandlers]);
-
-  const sendOffer = useCallback(async (iceRestart = false) => {
-    const peer = pcRef.current;
-    const id = callIdRef.current;
-    if (!peer || !id) return;
-    const now = Date.now();
-    if (now - lastOfferAtRef.current < 900) return;
-    lastOfferAtRef.current = now;
-    try {
-      if (iceRestart) peer.restartIce();
-      const offer = await peer.createOffer({ iceRestart });
-      await peer.setLocalDescription(offer);
-      socketRef.current?.emit('call:signal', {
-        callId: id,
-        kind: 'offer',
-        signal: offer
-      });
-    } catch (cause) {
-      console.error('Could not create call offer', cause);
-    }
-  }, []);
-
   const applyDefaultMic = useCallback(() => {
     // Nothing is auto-muted on this side. The server restores the saved mute
     // state right after the session connects, so a refresh never changes it.
@@ -1252,6 +1479,8 @@ export function useDuoApp() {
     try {
       if (pcRef.current || localStreamRef.current) closeLocalCall();
       lastOfferAtRef.current = 0;
+      reconnectAttemptsRef.current = 0;
+      setCallReconnectAttempt(0);
       await ensurePeer();
       applyDefaultMic();
       setCallMuted(false);
@@ -1285,13 +1514,16 @@ export function useDuoApp() {
       setCallStartedAt(Number.isFinite(startedAt) ? startedAt : Date.now());
       socketRef.current?.emit('call:accept', { callId: incomingCall.callId });
       setIncomingCall(null);
-      setCallState('ACTIVE');
+      setCallState('CONNECTING');
       // Host/Guest microphone state comes from the server's call:mic-state:
       // the Host stays muted until the Guest allows it, and the Guest's own
       // microphone is never muted by the session itself.
 
       const queued = pendingSignalsRef.current.splice(0);
       for (const item of queued) await handleSignal(item);
+      // If the caller's offer was lost (socket drop while ringing), this side
+      // still starts negotiation. Perfect negotiation resolves a race.
+      await sendOffer(false);
     } catch (cause) {
       showError(
         `Microphone permission is required: ${
@@ -1299,7 +1531,7 @@ export function useDuoApp() {
         }`
       );
     }
-  }, [applyDefaultMic, ensurePeer, handleSignal, incomingCall, showError]);
+  }, [applyDefaultMic, ensurePeer, handleSignal, incomingCall, sendOffer, showError]);
 
   const resumeCall = useCallback(async () => {
     if (resumingRef.current) return;
@@ -1313,7 +1545,9 @@ export function useDuoApp() {
       await ensurePeer();
       setCallState('RECONNECTING');
       socketRef.current?.emit('call:rejoin', { callId: id });
-      if (userRef.current?.role === 'HOST') await sendOffer(true);
+      // Both sides may restart ICE. The old implementation only let the Host
+      // recover, which left the call stuck if the Host was the one offline.
+      await attemptIceRestart();
     } catch (cause) {
       setCallState('RECONNECTING');
       showError(
@@ -1324,7 +1558,7 @@ export function useDuoApp() {
     } finally {
       resumingRef.current = false;
     }
-  }, [ensurePeer, sendOffer, showError, startCall]);
+  }, [attemptIceRestart, ensurePeer, showError, startCall]);
 
   const declineIncoming = useCallback(() => {
     if (incomingCall) {
@@ -1335,10 +1569,10 @@ export function useDuoApp() {
 
   const hangup = useCallback(() => {
     const activeId = callIdRef.current;
-    // Only the Host ends the session for good.
-    if (activeId && userRef.current?.role === 'HOST') {
-      socketRef.current?.emit('call:end', { callId: activeId });
-    }
+    // Always tell the server. It decides the semantics: the Host ends the
+    // session for good, while the Guest only marks itself away. Without this a
+    // Guest pressing End left the Host waiting on a call that is already gone.
+    if (activeId) socketRef.current?.emit('call:end', { callId: activeId });
     closeLocalCall();
   }, [closeLocalCall]);
 
@@ -1485,12 +1719,22 @@ export function useDuoApp() {
 
   /** Re-creates the audio connection after a refresh or network drop. */
   const resumeSessionIfNeeded = useCallback(async () => {
-    if (callIdRef.current && !pcRef.current) await resumeCall();
+    if (!callIdRef.current) return;
+    if (pcRef.current?.connectionState === 'connected') return;
+    if (!pcRef.current) {
+      await resumeCall();
+      return;
+    }
+    // The peer exists but may be in a failed/one-way state. Restarting ICE is
+    // cheap and idempotent; the watchdog keeps retrying until media is back.
+    attemptIceRestartRef.current();
   }, [resumeCall]);
 
-  // Any move away from the private surfaces silences the session; the
-  // microphone state stays exactly as this account left it.
+  // An active audio session keeps running across screens (including Home and
+  // Admin) so the user can background the app without losing the call. Only a
+  // deliberate "close chat" control pauses the peer's microphone.
   useEffect(() => {
+    if (callIdRef.current) return;
     if (screen === 'CHAT' || screen === 'STUDY') return;
     pauseAudioForPrivacy();
   }, [screen, pauseAudioForPrivacy]);
@@ -1527,6 +1771,21 @@ export function useDuoApp() {
     []
   );
 
+  // Mobile browsers may refuse autoplay after the tab has been in the
+  // background. The first user interaction is a guaranteed gesture, so use it
+  // to re-arm the remote audio element without changing the call state.
+  useEffect(() => {
+    const resume = () => {
+      if (callIdRef.current) playRemoteAudio();
+    };
+    window.addEventListener('pointerdown', resume, { passive: true });
+    window.addEventListener('keydown', resume);
+    return () => {
+      window.removeEventListener('pointerdown', resume);
+      window.removeEventListener('keydown', resume);
+    };
+  }, [playRemoteAudio]);
+
   useEffect(() => {
     if (!callStartedAt) {
       if (callTimerRef.current) clearInterval(callTimerRef.current);
@@ -1541,13 +1800,69 @@ export function useDuoApp() {
     };
   }, [callStartedAt]);
 
+  /**
+   * If initial negotiation stalls (a lost offer, a blocked ICE path or a
+   * browser that never transitions to `failed`), hand control to the unlimited
+   * reconnect loop instead of leaving the UI stuck on "Connecting" forever.
+   */
+  useEffect(() => {
+    if (callState !== 'CONNECTING' || !callId) return;
+    const timer = setTimeout(() => {
+      if (callIdRef.current && pcRef.current?.connectionState !== 'connected') {
+        setCallState('RECONNECTING');
+      }
+    }, 8_000);
+    return () => clearTimeout(timer);
+  }, [callState, callId]);
+
+  /**
+   * Unlimited reconnect loop. As long as the server still reports the session
+   * as live, this keeps retrying with exponential backoff (1s → 15s) and never
+   * gives up on its own. Only an explicit end/decline changes the call id or
+   * tears the peer down, which stops this loop.
+   */
   useEffect(() => {
     if (callState !== 'RECONNECTING' || !callId) return;
-    const retry = setInterval(() => {
-      socketRef.current?.emit('call:rejoin', { callId: callIdRef.current });
-    }, 5000);
-    return () => clearInterval(retry);
-  }, [callState, callId]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const schedule = (delay: number) => {
+      if (cancelled) return;
+      timer = setTimeout(() => void run(), delay);
+    };
+
+    const run = async () => {
+      if (cancelled || !callIdRef.current) return;
+      reconnectAttemptsRef.current += 1;
+      setCallReconnectAttempt(reconnectAttemptsRef.current);
+      try {
+        if (!pcRef.current) await ensurePeer();
+      } catch {
+        // The microphone can be temporarily unavailable while the OS finishes
+        // a device switch. Keep the session alive and try again on the next tick.
+      }
+      if (cancelled || !callIdRef.current) return;
+      if (socketRef.current?.connected) {
+        await attemptIceRestart();
+      }
+      if (cancelled || !callIdRef.current) return;
+      const delay = Math.min(
+        15_000,
+        1_000 * 2 ** Math.min(reconnectAttemptsRef.current - 1, 4)
+      );
+      schedule(delay);
+    };
+
+    schedule(500);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+  }, [callState, callId, ensurePeer, attemptIceRestart]);
 
   useEffect(() => {
     if (callState === 'ACTIVE') {
@@ -1568,7 +1883,16 @@ export function useDuoApp() {
     if (!user) return;
     const socket = io(API || window.location.origin, {
       withCredentials: true,
-      transports: ['websocket', 'polling']
+      transports: ['websocket', 'polling'],
+      // A call must not be lost because a phone roamed between networks,
+      // locked its screen or slept for a while. Keep trying forever; the call
+      // itself ends only when the Host ends it or the call record is retired.
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 5000,
+      randomizationFactor: 0.3,
+      timeout: 20000
     });
     socketRef.current = socket;
 
@@ -1576,6 +1900,16 @@ export function useDuoApp() {
       // Resume an existing session (for example after a network drop) without
       // opening any private content. Audio stays muted until the user asks.
       socket.emit('call:rejoin', callIdRef.current ? { callId: callIdRef.current } : {});
+      if (callIdRef.current) {
+        if (pcRef.current?.connectionState !== 'connected') {
+          setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
+          // Nudge WebRTC once the signalling channel is back. The watchdog
+          // keeps retrying this until media is genuinely connected.
+          setTimeout(() => {
+            if (callIdRef.current) attemptIceRestartRef.current();
+          }, 400);
+        }
+      }
       // Re-read the Host-managed ceiling after every reconnect so a value that
       // changed while this client was offline cannot leave a stale guard.
       void api<{ maxUploadMb: number; maxUploadBytes: number }>('/chat/upload-limit')
@@ -1594,11 +1928,20 @@ export function useDuoApp() {
     });
 
     socket.on('disconnect', () => {
-      // A dropped connection never ends the session and never changes this
-      // side's microphone choice. The session is restored on reconnect.
+      // A dropped socket never ends an audio session. The server keeps an
+      // ACTIVE call alive, the client keeps retrying forever, and the server
+      // re-sends the authoritative mic/speaker state on rejoin.
       if (callIdRef.current) {
-        setCallState('RECONNECTING');
-        setCallMuted(true);
+        // If the P2P media path is still healthy, the call itself keeps
+        // running; only signalling needs to catch up on reconnect. If media is
+        // not connected, the unlimited watchdog takes over.
+        if (pcRef.current?.connectionState !== 'connected') {
+          setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
+        }
+        // Hide private chat content on a real background/lock, but never mute
+        // the call or navigate away from a visible screen.
+        if (document.visibilityState === 'hidden') lockChatSession();
+        return;
       }
       lockChatSession();
       setScreen('HOME');
@@ -1953,20 +2296,30 @@ export function useDuoApp() {
     });
 
     socket.on('call:accepted', () => {
-      setCallState('ACTIVE');
       if (!callIdRef.current) return;
-      if (!lastOfferAtRef.current && userRef.current?.role === 'HOST') {
-        void sendOffer(false);
+      if (pcRef.current?.connectionState === 'connected') {
+        setCallState('ACTIVE');
+      } else {
+        setCallState((current) => (current === 'RECONNECTING' ? current : 'CONNECTING'));
       }
+      // Whichever side has not sent an offer yet starts negotiation. Perfect
+      // negotiation handles the case where both sides send one.
+      if (!lastOfferAtRef.current) void sendOffer(false);
     });
-    socket.on('call:peer-rejoined', async (payload: { callId?: string }) => {
-      if (userRef.current?.role !== 'HOST') return;
+    socket.on('call:peer-rejoined', (payload: { callId?: string }) => {
       if (payload?.callId) {
         callIdRef.current = payload.callId;
         setCallId(payload.callId);
       }
-      setCallState((current) => (current === 'ACTIVE' ? 'ACTIVE' : 'RECONNECTING'));
-      await sendOffer(true);
+      if (!callIdRef.current) return;
+      reconnectAttemptsRef.current = 0;
+      setCallReconnectAttempt(0);
+      // The peer is back on signalling. If our media path is still healthy,
+      // leave it alone; otherwise either side may drive ICE recovery.
+      if (pcRef.current?.connectionState !== 'connected') {
+        setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
+        attemptIceRestartRef.current();
+      }
     });
     socket.on('call:status', (payload: any) => {
       if (payload?.callId) {
@@ -1977,8 +2330,23 @@ export function useDuoApp() {
         const startedAt = new Date(payload.startedAt).getTime();
         if (Number.isFinite(startedAt)) setCallStartedAt((current) => current ?? startedAt);
       }
-      if (payload?.status === 'ACTIVE') setCallState('ACTIVE');
-      else if (payload?.status === 'RINGING') {
+      if (payload?.status === 'ACTIVE') {
+        if (!pcRef.current || !localStreamRef.current) {
+          // After a refresh the server still knows the call but this tab has no
+          // peer. Re-acquire the microphone and resume rather than showing a
+          // fake ACTIVE screen with no audio.
+          if (callIdRef.current) {
+            setCallState('RECONNECTING');
+            void resumeCall();
+          }
+        } else if (pcRef.current.connectionState === 'connected') {
+          setCallState('ACTIVE');
+        } else {
+          setCallState((current) =>
+            current === 'RECONNECTING' ? 'RECONNECTING' : 'CONNECTING'
+          );
+        }
+      } else if (payload?.status === 'RINGING') {
         setCallState((current) => (current === 'RECONNECTING' ? 'CONNECTING' : current));
       } else if (payload?.status === 'ENDED' || payload?.status === 'DECLINED') closeLocalCall();
     });
@@ -2031,8 +2399,12 @@ export function useDuoApp() {
     });
     socket.on('call:peer-offline', () => {
       if (!callIdRef.current) return;
-      setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
-      setCallMuted(true);
+      // The peer's signalling socket dropped, but the P2P audio path may still
+      // be alive. Only show Reconnecting when media is actually down. The
+      // server re-sends the authoritative mic/speaker state on rejoin.
+      if (pcRef.current?.connectionState !== 'connected') {
+        setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
+      }
     });
     socket.on('call:ended', () => {
       closeLocalCall();
@@ -2062,6 +2434,7 @@ export function useDuoApp() {
     lockChatSession,
     logout,
     playNotificationSound,
+    resumeCall,
     selectPeer,
     sendOffer,
     setScreen,
@@ -2071,24 +2444,44 @@ export function useDuoApp() {
   ]);
 
   /**
-   * Privacy guard: refreshing, closing/hiding the tab, locking the screen or
-   * switching apps ends the call, forgets the chat session and returns to the
-   * games home. Nothing about the private chat survives in memory.
+   * Privacy and lifecycle guard.
+   *
+   * An ACTIVE audio session is never torn down by a tab hide, screen lock, app
+   * switch or socket drop. Only private chat content is forgotten, and Chat is
+   * moved to Study so returning to the app never exposes messages. WebRTC and
+   * the remote audio element keep running in the background. When the page is
+   * restored, playback is re-armed and the reconnect watchdog resumes any
+   * dropped media path.
    */
   useEffect(() => {
     if (!user) return;
 
+    const callRunning = () =>
+      Boolean(callIdRef.current) &&
+      (callStateRef.current === 'ACTIVE' ||
+        callStateRef.current === 'CONNECTING' ||
+        callStateRef.current === 'RECONNECTING' ||
+        callStateRef.current === 'RINGING');
+
+    const hidePrivateContent = () => {
+      lockChatSession();
+      // Study is not promo-gated and still hosts the in-call controls.
+      if (screenRef.current === 'CHAT') setScreen('STUDY');
+    };
+
     const closeForPrivacy = (force = false) => {
+      if (callRunning()) {
+        // Background call: keep the microphone and speaker exactly as they
+        // are. Muting here would silently kill the other side's audio.
+        hidePrivateContent();
+        return;
+      }
       const privateSurface =
         screenRef.current === 'CHAT' ||
         screenRef.current === 'STUDY' ||
-        Boolean(callIdRef.current) ||
         chatUnlockedRef.current;
       if (!force && !privateSurface) return;
 
-      // Leaving the surface pauses audio but never ends the session. The Host
-      // microphone is muted through the backend; the Guest can unmute it only
-      // after returning through the code screen.
       pauseAudioForPrivacy();
       lockChatSession();
       setScreen('HOME');
@@ -2099,25 +2492,66 @@ export function useDuoApp() {
     };
 
     const onVisibility = () => {
-      if (document.visibilityState !== 'hidden') return;
+      if (document.visibilityState === 'visible') {
+        if (!callIdRef.current) return;
+        // Some mobile browsers pause media playback when the tab is hidden.
+        playRemoteAudio();
+        void resumeSessionIfNeeded();
+        return;
+      }
       // Opening the native file picker, camera or a permission sheet hides the
-      // tab. That is not the user locking their screen, so don't sign them out
-      // of the chat and redirect them to the home screen.
+      // tab. That is not the user locking their screen.
       if (mediaRequestPendingRef.current || mediaInteractionActive()) return;
       closeForPrivacy();
     };
     const onPageHide = () => {
       if (mediaInteractionActive()) return;
+      // pagehide also fires when a page enters the back/forward cache. Keep an
+      // active call audio session intact; a real unload is handled by the
+      // server's disconnect path, which preserves the call for rejoin.
+      if (callRunning()) {
+        hidePrivateContent();
+        return;
+      }
       closeForPrivacy(true);
+    };
+    const onPageShow = () => {
+      if (!callIdRef.current) return;
+      playRemoteAudio();
+      void resumeSessionIfNeeded();
+    };
+    const onOnline = () => {
+      if (!callIdRef.current) return;
+      socketRef.current?.emit('call:rejoin', { callId: callIdRef.current });
+      void resumeSessionIfNeeded();
+    };
+    const onOffline = () => {
+      if (!callIdRef.current) return;
+      if (pcRef.current?.connectionState !== 'connected') {
+        setCallState('RECONNECTING');
+      }
     };
 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
-  }, [user?.id, lockChatSession, pauseAudioForPrivacy, setScreen]);
+  }, [
+    user?.id,
+    lockChatSession,
+    pauseAudioForPrivacy,
+    playRemoteAudio,
+    resumeSessionIfNeeded,
+    setScreen
+  ]);
 
   useEffect(() => {
     if (!user) return;
@@ -2599,6 +3033,7 @@ export function useDuoApp() {
     callHidden,
     callSeconds,
     callStartedAt,
+    callReconnectAttempt,
     guestMicConsent,
     chatSessionUnlocked,
     remoteAudioRef,

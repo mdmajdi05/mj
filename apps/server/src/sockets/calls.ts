@@ -8,10 +8,128 @@ import { peerFor } from '../services/peer';
 
 type SignalPayload = { callId?: string; kind?: string; signal?: unknown };
 
+// A ringing participant who drops for a moment gets this long to reconnect
+// before the call is declined. Active calls never use this timer.
+const RINGING_DISCONNECT_GRACE_MS = 20_000;
+const CALL_SWEEP_INTERVAL_MS = 60_000;
+// Last-resort cleanup only. Reconnection is unlimited until the call is ended
+// or declined, so a call is retired only when BOTH participants have been gone
+// for a full day (for example both apps were force-killed and never reopened).
+// While even one participant is present the call is never auto-ended.
+const BOTH_LEFT_RETIRE_MS = 24 * 60 * 60_000;
+
+const ringingGraceTimers = new Map<string, NodeJS.Timeout>();
+let callWatchdogTimer: NodeJS.Timeout | null = null;
+
+function ringingGraceKey(callId: string, userId: string) {
+  return `${callId}:${userId}`;
+}
+
+function clearRingingGrace(callId: string, userId: string) {
+  const key = ringingGraceKey(callId, userId);
+  const timer = ringingGraceTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    ringingGraceTimers.delete(key);
+  }
+}
+
+/**
+ * Delays the "no-answer" decline for a ringing participant that just dropped.
+ * The timer re-checks the call, so a reconnect or accept wins the race.
+ */
+function scheduleRingingGrace(callId: string, userId: string) {
+  const key = ringingGraceKey(callId, userId);
+  if (ringingGraceTimers.has(key)) return;
+
+  const timer = setTimeout(async () => {
+    ringingGraceTimers.delete(key);
+    try {
+      const call = await prisma.call.findUnique({
+        where: { id: callId },
+        include: { participants: true }
+      });
+      if (call?.status !== CallStatus.RINGING) return;
+      const participant = call.participants.find((entry) => entry.userId === userId);
+      if (!participant?.leftAt) return; // reconnected in time
+
+      await prisma.call.update({
+        where: { id: call.id },
+        data: { status: CallStatus.DECLINED, endedAt: new Date() }
+      });
+      for (const entry of call.participants) {
+        if (entry.userId === userId) {
+          emitToUser(entry.userId, 'call:left', { callId: call.id });
+        } else {
+          emitToUser(entry.userId, 'call:ended', {
+            callId: call.id,
+            reason: 'no-answer'
+          });
+        }
+      }
+    } catch (error) {
+      console.error('Ringing call grace cleanup failed', error);
+    }
+  }, RINGING_DISCONNECT_GRACE_MS);
+  timer.unref?.();
+  ringingGraceTimers.set(key, timer);
+}
+
+/**
+ * Safety net: retires calls where both participants have been gone for a full
+ * day. A single participant reconnecting (or staying connected) never triggers
+ * this, so an active call can keep retrying for as long as needed.
+ */
+async function sweepStaleCalls() {
+  const now = Date.now();
+  const bothLeftBefore = new Date(now - BOTH_LEFT_RETIRE_MS);
+  const stale = await prisma.call.findMany({
+    where: {
+      status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+      participants: { every: { leftAt: { lt: bothLeftBefore } } }
+    },
+    include: { participants: true }
+  });
+
+  for (const call of stale) {
+    // Re-check atomically so a participant who rejoins mid-sweep is not retired.
+    const retired = await prisma.call.updateMany({
+      where: {
+        id: call.id,
+        status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+        participants: { every: { leftAt: { lt: bothLeftBefore } } }
+      },
+      data: { status: CallStatus.ENDED, endedAt: new Date() }
+    });
+    if (retired.count === 0) continue;
+
+    for (const participant of call.participants) {
+      emitToUser(participant.userId, 'call:status', {
+        callId: call.id,
+        status: 'ENDED'
+      });
+      emitToUser(participant.userId, 'call:ended', {
+        callId: call.id,
+        reason: 'expired'
+      });
+    }
+  }
+}
+
+export function startCallWatchdog() {
+  if (callWatchdogTimer) return;
+  callWatchdogTimer = setInterval(() => {
+    void sweepStaleCalls().catch((error) =>
+      console.error('Call watchdog sweep failed', error)
+    );
+  }, CALL_SWEEP_INTERVAL_MS);
+  callWatchdogTimer.unref?.();
+}
+
 /**
  * Privacy cleanup for a socket that drops (refresh, tab close, network loss,
- * screen lock). The call is ended for both sides instead of silently staying
- * alive with a disconnected participant.
+ * screen lock). Active calls survive so the participant can rejoin; ringing
+ * calls get a short grace period before being declined.
  */
 export async function endCallsForDisconnect(userId: string, username: string) {
   const calls = await prisma.call.findMany({
@@ -23,39 +141,36 @@ export async function endCallsForDisconnect(userId: string, username: string) {
   });
 
   for (const call of calls) {
-    await prisma.callParticipant.updateMany({
-      where: { callId: call.id, userId },
-      data: { leftAt: new Date() }
-    });
+    const participant = call.participants.find((entry) => entry.userId === userId);
+    // Keep the original leftAt on repeated disconnects so the stale-call
+    // watchdog can still retire a session nobody is returning to.
+    const wasPresent = !participant?.leftAt;
+    if (wasPresent) {
+      await prisma.callParticipant.updateMany({
+        where: { callId: call.id, userId },
+        data: { leftAt: new Date() }
+      });
+    }
 
     if (call.status === CallStatus.RINGING) {
-      await prisma.call.update({
-        where: { id: call.id },
-        data: { status: CallStatus.DECLINED, endedAt: new Date() }
-      });
-      for (const participant of call.participants) {
-        if (participant.userId === userId) {
-          emitToUser(participant.userId, 'call:left', { callId: call.id });
-        } else {
-          emitToUser(participant.userId, 'call:ended', {
-            callId: call.id,
-            reason: 'no-answer'
-          });
-        }
-      }
+      // Do not kill a ringing call because of a two-second drop. Only RINGING
+      // takes this path; a declined call is never revived by the grace timer.
+      scheduleRingingGrace(call.id, userId);
       continue;
     }
 
     // An active session survives a dropped network, a refresh or a locked
     // screen. The other side shows "reconnecting" and the session resumes as
     // soon as the participant is back. Only the Host can end it.
-    for (const participant of call.participants) {
-      if (participant.userId !== userId) {
-        emitToUser(participant.userId, 'call:peer-offline', {
-          callId: call.id,
-          userId,
-          username
-        });
+    if (wasPresent) {
+      for (const entry of call.participants) {
+        if (entry.userId !== userId) {
+          emitToUser(entry.userId, 'call:peer-offline', {
+            callId: call.id,
+            userId,
+            username
+          });
+        }
       }
     }
   }
@@ -221,8 +336,9 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     });
     await prisma.callParticipant.updateMany({
       where: { callId: call.id, userId: user.id },
-      data: { joinedAt: new Date() }
+      data: { joinedAt: new Date(), leftAt: null }
     });
+    clearRingingGrace(call.id, user.id);
     for (const participant of call.participants) {
       emitToUser(participant.userId, 'call:accepted', { callId: call.id, startedAt: call.startedAt });
       emitToUser(participant.userId, 'call:status', {
@@ -319,9 +435,9 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
   });
 
   /**
-   * Used after a transient in-call WebRTC reset. Disconnects, refreshes and
-   * page hides end the call (see endCallsForDisconnect), so no private chat
-   * session is restored silently.
+   * Resumes an existing session after a socket reconnect, refresh, page hide or
+   * network handover. Idempotent: repeated callers do not re-notify the peer or
+   * rewrite join state unless this participant was actually away.
    */
   socket.on('call:rejoin', async (payload: { callId?: string }) => {
     const call = payload?.callId
@@ -339,18 +455,31 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
           }
         });
     if (!call || !isParticipant(call)) {
-      socket.emit('call:status', { status: 'ENDED' });
+      // The session was retired while this side was away: only the reconnecting
+      // user is told to close it.
+      socket.emit(
+        'call:status',
+        payload?.callId ? { callId: payload.callId, status: 'ENDED' } : { status: 'ENDED' }
+      );
+      socket.emit('call:left', payload?.callId ? { callId: payload.callId } : {});
       return;
     }
     if (call.status !== CallStatus.RINGING && call.status !== CallStatus.ACTIVE) {
       socket.emit('call:status', { callId: call.id, status: 'ENDED' });
+      socket.emit('call:left', { callId: call.id });
       return;
     }
 
-    await prisma.callParticipant.updateMany({
-      where: { callId: call.id, userId: user.id },
-      data: { joinedAt: new Date(), leftAt: null }
-    });
+    const me = call.participants.find((participant) => participant.userId === user.id);
+    const wasAbsent = Boolean(me?.leftAt);
+    const shouldJoin = wasAbsent || !me?.joinedAt;
+    if (shouldJoin) {
+      await prisma.callParticipant.updateMany({
+        where: { callId: call.id, userId: user.id },
+        data: { joinedAt: new Date(), leftAt: null }
+      });
+      clearRingingGrace(call.id, user.id);
+    }
 
     socket.emit('call:status', {
       callId: call.id,
@@ -358,13 +487,17 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
       startedAt: call.startedAt
     });
 
-    const target = call.participants.find((participant) => participant.userId !== user.id);
-    if (target) {
-      emitToUser(target.userId, 'call:peer-rejoined', {
-        callId: call.id,
-        userId: user.id,
-        username: user.username
-      });
+    // Only a participant who was actually away needs a peer notification. The
+    // reconnect loop emits rejoin repeatedly, so this stays idempotent.
+    if (shouldJoin) {
+      const target = call.participants.find((participant) => participant.userId !== user.id);
+      if (target) {
+        emitToUser(target.userId, 'call:peer-rejoined', {
+          callId: call.id,
+          userId: user.id,
+          username: user.username
+        });
+      }
     }
     // Restore every mute/speaker choice so a refresh never silently mutes a
     // microphone or a speaker.
@@ -376,6 +509,10 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     if (!['offer', 'answer', 'ice'].includes(String(payload.kind))) return;
     const call = await callFor(payload.callId);
     if (!call || !isParticipant(call)) return;
+    // Both RINGING (offer/answer startup) and ACTIVE (ICE restarts) carry
+    // signals. A participant with leftAt may still be reconnecting because the
+    // rejoin write and the ICE restart can race, so only non-participants and
+    // retired calls are rejected here.
     if (call.status !== CallStatus.RINGING && call.status !== CallStatus.ACTIVE) return;
 
     const target = call.participants.find((participant) => participant.userId !== user.id);

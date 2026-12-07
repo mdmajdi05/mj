@@ -2,7 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import { prisma, resolveSession, type AuthUser } from '../middleware/auth';
 import { addConnection, onlineUserIds, removeConnection } from '../services/presence';
 import { bindRealtime, emitToUser } from '../services/notifier';
-import { registerCallSocketHandlers, endCallsForDisconnect } from './calls';
+import { registerCallSocketHandlers, endCallsForDisconnect, startCallWatchdog } from './calls';
 import { registerChatSocketHandlers, registerPermissionSocketHandlers } from './chat';
 import { registerGameSocketHandlers } from './games';
 
@@ -31,6 +31,7 @@ function broadcastPresence(io: Server) {
 
 export function attachSocketHandlers(io: Server) {
   bindRealtime(io);
+  startCallWatchdog();
 
   io.use(async (socket: Socket, next) => {
     try {
