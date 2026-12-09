@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 import { prisma, resolveSession, type AuthUser } from '../middleware/auth';
 import { addConnection, onlineUserIds, removeConnection } from '../services/presence';
+import { getCallSettings } from '../services/callSettings';
 import { bindRealtime, emitToUser } from '../services/notifier';
 import { registerCallSocketHandlers, endCallsForDisconnect, startCallWatchdog } from './calls';
 import { registerChatSocketHandlers, registerPermissionSocketHandlers } from './chat';
@@ -77,6 +78,9 @@ export function attachSocketHandlers(io: Server) {
       .count({ where: { userId: user.id, readAt: null } })
       .catch(() => 0);
     socket.emit('notification:count', { count: unreadNotifications });
+    getCallSettings()
+      .then((settings) => socket.emit('call:settings', settings))
+      .catch(() => undefined);
 
     registerChatSocketHandlers(io, socket);
     registerPermissionSocketHandlers(io, socket);

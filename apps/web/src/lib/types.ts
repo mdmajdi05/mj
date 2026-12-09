@@ -145,16 +145,32 @@ export type StudySeedReply = {
   sortOrder: number;
 };
 
+export type CallType = 'AUDIO' | 'VIDEO';
+
+export type GuestMuteHostPolicy = 'ON_LEAVE_CHAT' | 'ON_LEAVE_CHROME' | 'NEVER';
+
+export type CallSettings = {
+  hostAlwaysHearsGuest: boolean;
+  guestMuteHostPolicy: GuestMuteHostPolicy;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+};
+
 export type CallParticipant = {
   id: string;
   userId: string;
   joinedAt?: string | null;
   leftAt?: string | null;
+  selfMuted?: boolean;
+  mutedByPeer?: boolean;
+  speakerOn?: boolean;
+  videoOn?: boolean;
   user?: { username: string; role: Role };
 };
 
 export type CallRecord = {
   id: string;
+  callType?: CallType;
   status: 'RINGING' | 'ACTIVE' | 'ENDED' | 'DECLINED';
   startedAt: string;
   endedAt?: string | null;
@@ -176,12 +192,14 @@ export type Summary = {
   onlineUserIds: string[];
   contacts?: Contact[];
   activeCall: CallRecord | null;
+  callSettings?: CallSettings;
 };
 
 export type IncomingCall = {
   callId: string;
   from: string;
   createdAt?: string;
+  callType?: CallType;
 };
 
 export type CallState = 'IDLE' | 'RINGING' | 'CONNECTING' | 'ACTIVE' | 'RECONNECTING' | 'ENDED';

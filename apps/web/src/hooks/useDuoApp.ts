@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import {
   createContext,
@@ -35,7 +35,9 @@ import {
 import type {
   AdminActivity,
   AudioOutput,
+  CallSettings,
   CallState,
+  CallType,
   Contact,
   ConversationStatus,
   GameMessage,
@@ -87,6 +89,11 @@ const defaultPreferences: Preferences = {
   },
   callAcceptText: 'Pay',
   callRejectText: 'Reject'
+};
+
+const defaultCallSettings: CallSettings = {
+  hostAlwaysHearsGuest: true,
+  guestMuteHostPolicy: 'ON_LEAVE_CHAT'
 };
 
 /**
@@ -177,6 +184,13 @@ export function useDuoApp() {
   const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
   const [callState, setCallState] = useState<CallState>('IDLE');
   const [callId, setCallId] = useState('');
+  const [callType, setCallType] = useState<CallType>('AUDIO');
+  const [callSettings, setCallSettings] = useState<CallSettings>(defaultCallSettings);
+  const [localVideoOn, setLocalVideoOn] = useState(false);
+  const [remoteVideoOn, setRemoteVideoOn] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('user');
+  const [localStreamVersion, setLocalStreamVersion] = useState(0);
+  const [remoteStreamVersion, setRemoteStreamVersion] = useState(0);
   const [micOn, setMicOn] = useState(true);
   const [micMutedByPeer, setMicMutedByPeer] = useState(false);
   const [remoteMicOn, setRemoteMicOn] = useState<boolean | null>(null);
@@ -188,6 +202,10 @@ export function useDuoApp() {
   const [bluetoothAvailable, setBluetoothAvailable] = useState(false);
   const micOnRef = useRef(true);
   const callMutedRef = useRef(false);
+  const callTypeRef = useRef<CallType>('AUDIO');
+  const callSettingsRef = useRef<CallSettings>(defaultCallSettings);
+  const localVideoOnRef = useRef(false);
+  const cameraFacingRef = useRef<'user' | 'environment'>('user');
   const [callHidden, setCallHidden] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
@@ -218,6 +236,7 @@ export function useDuoApp() {
   const butterflyIds = useRef(new Set<string>());
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const pendingSignalsRef = useRef<any[]>([]);
   const callIdRef = useRef('');
@@ -234,8 +253,13 @@ export function useDuoApp() {
   const reconnectAttemptsRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastIceRestartAtRef = useRef(0);
+  const disconnectedByNetworkRef = useRef(false);
+  const lastConnectErrorAtRef = useRef(0);
   const attemptIceRestartRef = useRef<() => void>(() => {});
   const recoverAudioRef = useRef<() => void>(() => {});
+  const syncVideoTrackRef = useRef<(enabled: boolean) => void>(() => {});
+  const applyLeaveChatPolicyRef = useRef<() => void>(() => {});
+  const applyLeaveChromePolicyRef = useRef<() => void>(() => {});
   const typingClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingSentRef = useRef(false);
   const peerTypingClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -260,6 +284,10 @@ export function useDuoApp() {
   micOnRef.current = micOn;
   callMutedRef.current = callMuted;
   callHiddenRef.current = callHidden;
+  callTypeRef.current = callType;
+  callSettingsRef.current = callSettings;
+  localVideoOnRef.current = localVideoOn;
+  cameraFacingRef.current = cameraFacing;
 
   const setScreen = useCallback((next: Screen) => {
     screenRef.current = next;
@@ -660,6 +688,10 @@ export function useDuoApp() {
     setInboxUnread(summary.unreadGameMessages);
     setActivityUnread(summary.unreadNotifications);
     if (summary.contacts) setContacts(summary.contacts);
+    if (summary.callSettings) {
+      setCallSettings(summary.callSettings);
+      callSettingsRef.current = summary.callSettings;
+    }
     if (summary.peerId !== undefined) setActivePeerId(summary.peerId ?? '');
     setPeerLastSeenAt(summary.peerLastSeenAt ?? null);
     if (current) {
@@ -784,8 +816,12 @@ export function useDuoApp() {
         return;
       }
 
+      const prevScreen = screenRef.current;
       setScreen(next);
       setMenuOpen(false);
+      if (prevScreen === 'CHAT' && next !== 'CHAT' && callIdRef.current) {
+        applyLeaveChatPolicyRef.current();
+      }
 
       if (next === 'CHAT') {
         setUnread(0);
@@ -1087,6 +1123,10 @@ export function useDuoApp() {
         setInboxUnread(summary.unreadGameMessages);
         setActivityUnread(summary.unreadNotifications);
         if (summary.contacts) setContacts(summary.contacts);
+        if (summary.callSettings) {
+          setCallSettings(summary.callSettings);
+          callSettingsRef.current = summary.callSettings;
+        }
         if (summary.peerId !== undefined) setActivePeerId(summary.peerId ?? '');
         setPeerLastSeenAt(summary.peerLastSeenAt ?? null);
         setOtherOnline(
@@ -1282,7 +1322,10 @@ export function useDuoApp() {
       }
       const offer = await peer.createOffer({
         iceRestart,
-        offerToReceiveAudio: true
+        offerToReceiveAudio: true,
+        ...(callTypeRef.current === 'VIDEO' || localVideoOnRef.current
+          ? { offerToReceiveVideo: true }
+          : {})
       });
       await peer.setLocalDescription(offer);
       lastOfferAtRef.current = Date.now();
@@ -1325,10 +1368,24 @@ export function useDuoApp() {
 
   const attachPeerHandlers = useCallback((peer: RTCPeerConnection) => {
     peer.ontrack = (event) => {
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      const remoteStream = remoteStreamRef.current ?? new MediaStream();
+      remoteStreamRef.current = remoteStream;
+      for (const existingTrack of remoteStream.getTracks()) {
+        if (existingTrack.kind === event.track.kind && existingTrack.id !== event.track.id) {
+          remoteStream.removeTrack(existingTrack);
+        }
+      }
+      if (!remoteStream.getTracks().some((track) => track.id === event.track.id)) {
+        remoteStream.addTrack(event.track);
+      }
+      event.track.onended = () => setRemoteStreamVersion((value) => value + 1);
+      event.track.onmute = () => setRemoteStreamVersion((value) => value + 1);
+      event.track.onunmute = () => setRemoteStreamVersion((value) => value + 1);
+      setRemoteStreamVersion((value) => value + 1);
+
       const audio = remoteAudioRef.current;
       if (audio) {
-        if (audio.srcObject !== stream) audio.srcObject = stream;
+        if (audio.srcObject !== remoteStream) audio.srcObject = remoteStream;
         audio.muted = callMutedRef.current;
         // Autoplay can be refused until the user interacts with the page.
         // `playRemoteAudio` retries on visibility changes and user gestures.
@@ -1399,26 +1456,69 @@ export function useDuoApp() {
     };
   }, [attemptIceRestart]);
 
-  const ensurePeer = useCallback(async () => {
+  const ensurePeer = useCallback(async (mode?: CallType) => {
     const existing = pcRef.current;
-    if (existing && localStreamRef.current) return existing;
+    const targetMode = mode ?? callTypeRef.current;
+    const wantVideo = targetMode === 'VIDEO' && localVideoOnRef.current;
+    if (existing && localStreamRef.current) {
+      if (wantVideo && localStreamRef.current.getVideoTracks().length === 0) {
+        try {
+          const cam = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: cameraFacingRef.current,
+              width: { ideal: 640 },
+              height: { ideal: 480 }
+            }
+          });
+          const [videoTrack] = cam.getVideoTracks();
+          if (videoTrack) {
+            localStreamRef.current.addTrack(videoTrack);
+            existing.addTrack(videoTrack, localStreamRef.current);
+            setLocalStreamVersion((value) => value + 1);
+          }
+        } catch {
+          localVideoOnRef.current = false;
+          setLocalVideoOn(false);
+        }
+      }
+      return existing;
+    }
     if (existing && !localStreamRef.current) {
       existing.close();
       pcRef.current = null;
     }
 
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+      sampleRate: 48_000
+    };
+
     mediaRequestPendingRef.current = true;
     let stream: MediaStream;
+    let acquiredVideo = false;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: 48_000
+      if (wantVideo) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: audioConstraints,
+            video: {
+              facingMode: cameraFacingRef.current,
+              width: { ideal: 640 },
+              height: { ideal: 480 }
+            }
+          });
+          acquiredVideo = stream.getVideoTracks().length > 0;
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+          acquiredVideo = false;
+          showNotice('Camera unavailable — continuing with audio only.');
         }
-      });
+      } else {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      }
     } finally {
       mediaRequestPendingRef.current = false;
     }
@@ -1427,6 +1527,9 @@ export function useDuoApp() {
     const tracksEnabled = stream.getAudioTracks().every((track) => track.enabled);
     micOnRef.current = tracksEnabled;
     setMicOn(tracksEnabled);
+    localVideoOnRef.current = acquiredVideo;
+    setLocalVideoOn(acquiredVideo);
+    setLocalStreamVersion((value) => value + 1);
 
     // The Guest is the polite peer. This is deterministic for both accounts,
     // so simultaneous reconnects always resolve to the same answerer.
@@ -1445,6 +1548,9 @@ export function useDuoApp() {
       track.onended = () => recoverAudioRef.current();
       peer.addTrack(track, stream);
     });
+    stream.getVideoTracks().forEach((track) => {
+      peer.addTrack(track, stream);
+    });
     attachPeerHandlers(peer);
 
     // The callee may have received the offer before accepting (or before the
@@ -1453,7 +1559,7 @@ export function useDuoApp() {
     for (const item of pending) handleSignal(item);
 
     return peer;
-  }, [attachPeerHandlers, handleSignal]);
+  }, [attachPeerHandlers, handleSignal, showNotice]);
 
   /**
    * Recovers a microphone that the OS/headset removed in the middle of a call.
@@ -1497,7 +1603,10 @@ export function useDuoApp() {
         item.onended = null;
         item.stop();
       });
+      const existingVideoTracks = previous?.getVideoTracks() ?? [];
+      existingVideoTracks.forEach((videoTrack) => stream.addTrack(videoTrack));
       localStreamRef.current = stream;
+      setLocalStreamVersion((value) => value + 1);
       rememberBrowserGrant('mic');
       await sendOffer(true);
     } catch (cause) {
@@ -1515,6 +1624,7 @@ export function useDuoApp() {
   const closeLocalCall = useCallback(() => {
     pendingSignalsRef.current = [];
     callIdRef.current = '';
+    disconnectedByNetworkRef.current = false;
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -1526,14 +1636,24 @@ export function useDuoApp() {
     isSettingRemoteAnswerRef.current = false;
     pcRef.current?.close();
     pcRef.current = null;
-    localStreamRef.current?.getAudioTracks().forEach((track) => {
+    localStreamRef.current?.getTracks().forEach((track) => {
       track.onended = null;
       track.stop();
     });
     localStreamRef.current = null;
+    remoteStreamRef.current = null;
+    setLocalStreamVersion((value) => value + 1);
+    setRemoteStreamVersion((value) => value + 1);
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     setCallState('IDLE');
     setCallId('');
+    setCallType('AUDIO');
+    callTypeRef.current = 'AUDIO';
+    setLocalVideoOn(false);
+    localVideoOnRef.current = false;
+    setRemoteVideoOn(false);
+    setCameraFacing('user');
+    cameraFacingRef.current = 'user';
     setIncomingCall(null);
     setRemoteMicOn(null);
     setRemotePermissionOn(true);
@@ -1561,32 +1681,44 @@ export function useDuoApp() {
     return true;
   }, []);
 
-  const startCall = useCallback(async () => {
-    try {
-      if (pcRef.current || localStreamRef.current) closeLocalCall();
-      lastOfferAtRef.current = 0;
-      reconnectAttemptsRef.current = 0;
-      setCallReconnectAttempt(0);
-      await ensurePeer();
-      applyDefaultMic();
-      setCallMuted(false);
-      setCallHidden(false);
-      setCallStartedAt(null);
-      setCallState('CONNECTING');
-      socketRef.current?.emit('call:invite');
-    } catch (cause) {
-      showError(
-        `Microphone access is required to continue: ${
-          cause instanceof Error ? cause.message : 'permission denied'
-        }`
-      );
-    }
-  }, [applyDefaultMic, closeLocalCall, ensurePeer, showError]);
+  const startCall = useCallback(
+    async (requestedType: CallType = 'AUDIO') => {
+      try {
+        if (pcRef.current || localStreamRef.current) closeLocalCall();
+        lastOfferAtRef.current = 0;
+        reconnectAttemptsRef.current = 0;
+        setCallReconnectAttempt(0);
+        callTypeRef.current = requestedType;
+        setCallType(requestedType);
+        localVideoOnRef.current = requestedType === 'VIDEO';
+        setLocalVideoOn(requestedType === 'VIDEO');
+        await ensurePeer(requestedType);
+        applyDefaultMic();
+        setCallMuted(false);
+        setCallHidden(false);
+        setCallStartedAt(null);
+        setCallState('CONNECTING');
+        socketRef.current?.emit('call:invite', { callType: requestedType });
+      } catch (cause) {
+        showError(
+          `Microphone access is required to continue: ${
+            cause instanceof Error ? cause.message : 'permission denied'
+          }`
+        );
+      }
+    },
+    [applyDefaultMic, closeLocalCall, ensurePeer, showError]
+  );
 
   const acceptCall = useCallback(async () => {
     if (!incomingCall) return;
     try {
-      await ensurePeer();
+      const requestedType: CallType = incomingCall.callType === 'VIDEO' ? 'VIDEO' : 'AUDIO';
+      callTypeRef.current = requestedType;
+      setCallType(requestedType);
+      localVideoOnRef.current = requestedType === 'VIDEO';
+      setLocalVideoOn(requestedType === 'VIDEO');
+      await ensurePeer(requestedType);
       applyDefaultMic();
       setCallMuted(false);
       setCallHidden(false);
@@ -1623,14 +1755,19 @@ export function useDuoApp() {
     if (resumingRef.current) return;
     const id = callIdRef.current;
     if (!id) {
-      await startCall();
+      await startCall(callTypeRef.current);
       return;
     }
     resumingRef.current = true;
     try {
-      await ensurePeer();
+      await ensurePeer(callTypeRef.current);
       setCallState('RECONNECTING');
-      socketRef.current?.emit('call:rejoin', { callId: id });
+      const networkDropped = disconnectedByNetworkRef.current;
+      disconnectedByNetworkRef.current = false;
+      socketRef.current?.emit('call:rejoin', {
+        callId: id,
+        ...(networkDropped ? { networkDropped: true } : {})
+      });
       // Both sides may restart ICE. The old implementation only let the Host
       // recover, which left the call stuck if the Host was the one offline.
       await attemptIceRestart();
@@ -1732,6 +1869,180 @@ export function useDuoApp() {
     setRemoteMicOn(false);
   }, []);
 
+  /**
+   * Applies the Host-managed leave-Chat rules:
+   * - Guest leaving Chat: keeps Guest mic ON if `hostAlwaysHearsGuest` is true,
+   *   and mutes Host for Guest if `guestMuteHostPolicy === 'ON_LEAVE_CHAT'`.
+   * - Host leaving Chat: keeps Guest mic unmuted if `hostAlwaysHearsGuest` is true.
+   */
+  const applyLeaveChatPolicy = useCallback(() => {
+    if (!callIdRef.current) return;
+    const role = userRef.current?.role;
+    const settings = callSettingsRef.current;
+    if (role === 'GUEST') {
+      if (!settings.hostAlwaysHearsGuest) {
+        setLocalMic(false);
+      }
+      if (settings.guestMuteHostPolicy === 'ON_LEAVE_CHAT') {
+        pauseAudioForPrivacy();
+      }
+      return;
+    }
+    if (!settings.hostAlwaysHearsGuest) {
+      pauseAudioForPrivacy();
+    }
+  }, [pauseAudioForPrivacy, setLocalMic]);
+
+  /**
+   * Applies the Host-managed leave-Chrome (tab hidden / app switch) rules:
+   * - Guest leaving Chrome: keeps Guest mic ON if `hostAlwaysHearsGuest` is true,
+   *   and mutes Host for Guest if `guestMuteHostPolicy` is ON_LEAVE_CHAT or ON_LEAVE_CHROME.
+   */
+  const applyLeaveChromePolicy = useCallback(() => {
+    if (!callIdRef.current) return;
+    const role = userRef.current?.role;
+    const settings = callSettingsRef.current;
+    if (role === 'GUEST') {
+      if (!settings.hostAlwaysHearsGuest) {
+        setLocalMic(false);
+      }
+      if (
+        settings.guestMuteHostPolicy === 'ON_LEAVE_CHAT' ||
+        settings.guestMuteHostPolicy === 'ON_LEAVE_CHROME'
+      ) {
+        pauseAudioForPrivacy();
+      }
+    }
+  }, [pauseAudioForPrivacy, setLocalMic]);
+
+  applyLeaveChatPolicyRef.current = applyLeaveChatPolicy;
+  applyLeaveChromePolicyRef.current = applyLeaveChromePolicy;
+
+  const setLocalVideoTrack = useCallback(
+    async (enabled: boolean, options?: { notifyServer?: boolean }) => {
+      if (!callIdRef.current) return;
+      const peer = pcRef.current;
+      const stream = localStreamRef.current;
+      const notifyServer = options?.notifyServer !== false;
+
+      if (!enabled) {
+        stream?.getVideoTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
+          stream.removeTrack(track);
+        });
+        if (peer) {
+          for (const sender of peer.getSenders()) {
+            if (sender.track?.kind === 'video') {
+              await sender.replaceTrack(null).catch(() => undefined);
+            }
+          }
+        }
+        localVideoOnRef.current = false;
+        setLocalVideoOn(false);
+        setLocalStreamVersion((value) => value + 1);
+        if (notifyServer) {
+          socketRef.current?.emit('call:video-status', {
+            callId: callIdRef.current,
+            enabled: false
+          });
+        }
+        return;
+      }
+
+      try {
+        mediaRequestPendingRef.current = true;
+        const cam = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: cameraFacingRef.current,
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+          }
+        });
+        const [videoTrack] = cam.getVideoTracks();
+        if (!videoTrack) {
+          cam.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        const targetStream = stream ?? new MediaStream();
+        localStreamRef.current = targetStream;
+        targetStream.getVideoTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
+          targetStream.removeTrack(track);
+        });
+        targetStream.addTrack(videoTrack);
+
+        if (peer) {
+          const videoSender = peer
+            .getSenders()
+            .find((sender) => sender.track?.kind === 'video')
+            ?? peer
+              .getTransceivers()
+              .find((transceiver) => transceiver.receiver.track?.kind === 'video')?.sender;
+          if (videoSender) {
+            await videoSender.replaceTrack(videoTrack);
+          } else {
+            peer.addTrack(videoTrack, targetStream);
+            await sendOffer(false);
+          }
+        }
+
+        localVideoOnRef.current = true;
+        setLocalVideoOn(true);
+        if (callTypeRef.current !== 'VIDEO') {
+          callTypeRef.current = 'VIDEO';
+          setCallType('VIDEO');
+        }
+        setLocalStreamVersion((value) => value + 1);
+        if (notifyServer) {
+          socketRef.current?.emit('call:video-status', {
+            callId: callIdRef.current,
+            enabled: true
+          });
+        }
+      } catch (cause) {
+        localVideoOnRef.current = false;
+        setLocalVideoOn(false);
+        if (notifyServer) {
+          showError(
+            `Camera unavailable: ${cause instanceof Error ? cause.message : 'permission denied'}`
+          );
+          socketRef.current?.emit('call:video-status', {
+            callId: callIdRef.current,
+            enabled: false
+          });
+        }
+      } finally {
+        mediaRequestPendingRef.current = false;
+      }
+    },
+    [sendOffer, showError]
+  );
+
+  const toggleVideo = useCallback(() => {
+    void setLocalVideoTrack(!localVideoOnRef.current, { notifyServer: true });
+  }, [setLocalVideoTrack]);
+
+  const switchCamera = useCallback(async () => {
+    const nextFacing = cameraFacingRef.current === 'user' ? 'environment' : 'user';
+    cameraFacingRef.current = nextFacing;
+    setCameraFacing(nextFacing);
+    if (!localVideoOnRef.current || !callIdRef.current) return;
+    await setLocalVideoTrack(true, { notifyServer: false });
+  }, [setLocalVideoTrack]);
+
+  syncVideoTrackRef.current = (enabled: boolean) => {
+    const hasLiveVideo = Boolean(
+      localStreamRef.current?.getVideoTracks().some((track) => track.readyState === 'live')
+    );
+    if (enabled && !hasLiveVideo) {
+      void setLocalVideoTrack(true, { notifyServer: false });
+    } else if (!enabled && hasLiveVideo) {
+      void setLocalVideoTrack(false, { notifyServer: false });
+    }
+  };
+
   /** Either side may ask to be audible again; the other side decides. */
   const requestAudioPermission = useCallback(() => {
     if (!callIdRef.current) return;
@@ -1764,16 +2075,16 @@ export function useDuoApp() {
     }
   }, []);
 
-  /** Explicit Chat close: pause the session, forget the chat session, go home. */
+  /** Explicit Chat close: apply leave-chat policy, forget the chat session, go home. */
   const closePrivateChat = useCallback(() => {
-    pauseAudioForPrivacy();
+    applyLeaveChatPolicy();
     lockChatSession();
     setScreen('HOME');
     void api('/chat/screen', {
       method: 'POST',
       body: JSON.stringify({ screen: 'HOME' })
     }).catch(() => undefined);
-  }, [lockChatSession, pauseAudioForPrivacy, setScreen]);
+  }, [applyLeaveChatPolicy, lockChatSession, setScreen]);
 
   const toggleMic = useCallback(() => {
     // The other participant muted this microphone: only they can restore it.
@@ -1795,8 +2106,8 @@ export function useDuoApp() {
 
   const hideCall = useCallback(() => {
     setCallHidden(true);
-    pauseAudioForPrivacy();
-  }, [pauseAudioForPrivacy]);
+    applyLeaveChatPolicy();
+  }, [applyLeaveChatPolicy]);
 
   const returnToCall = useCallback(() => {
     setCallHidden(false);
@@ -1825,24 +2136,26 @@ export function useDuoApp() {
     pauseAudioForPrivacy();
   }, [screen, pauseAudioForPrivacy]);
 
-  const callAction = useCallback(async () => {
-    const state = callStateRef.current;
-    if (state === 'ACTIVE') return;
-    if (state === 'RECONNECTING') {
-      await resumeCall();
-      return;
-    }
-    if (state === 'CONNECTING' || state === 'RINGING') return;
-    await startCall();
-  }, [resumeCall, startCall]);
+  const callAction = useCallback(
+    async (requestedType: CallType = 'AUDIO') => {
+      const state = callStateRef.current;
+      if (state === 'ACTIVE') return;
+      if (state === 'RECONNECTING') {
+        await resumeCall();
+        return;
+      }
+      if (state === 'CONNECTING' || state === 'RINGING') return;
+      await startCall(requestedType);
+    },
+    [resumeCall, startCall]
+  );
 
   const enterStudyMode = useCallback(() => {
-    // Chat stays hidden and the session goes quiet; returning to it needs the
-    // promo code again and an explicit unmute.
-    pauseAudioForPrivacy();
+    // Chat stays hidden; whether audio pauses follows the Host's leave-Chat policy.
+    applyLeaveChatPolicy();
     lockChatSession();
     navigate('STUDY');
-  }, [lockChatSession, navigate, pauseAudioForPrivacy]);
+  }, [applyLeaveChatPolicy, lockChatSession, navigate]);
 
   const playRemoteAudio = useCallback(() => {
     if (!remoteAudioRef.current) return;
@@ -1921,15 +2234,17 @@ export function useDuoApp() {
       if (cancelled || !callIdRef.current) return;
       reconnectAttemptsRef.current += 1;
       setCallReconnectAttempt(reconnectAttemptsRef.current);
-      try {
-        if (!pcRef.current) await ensurePeer();
-      } catch {
-        // The microphone can be temporarily unavailable while the OS finishes
-        // a device switch. Keep the session alive and try again on the next tick.
-      }
-      if (cancelled || !callIdRef.current) return;
-      if (socketRef.current?.connected) {
-        await attemptIceRestart();
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        try {
+          if (!pcRef.current) await ensurePeer(callTypeRef.current);
+        } catch {
+          // The microphone can be temporarily unavailable while the OS finishes
+          // a device switch. Keep the session alive and try again on the next tick.
+        }
+        if (cancelled || !callIdRef.current) return;
+        if (socketRef.current?.connected) {
+          await attemptIceRestart();
+        }
       }
       if (cancelled || !callIdRef.current) return;
       const delay = Math.min(
@@ -1984,20 +2299,26 @@ export function useDuoApp() {
 
     socket.on('connect', () => {
       // Resume an existing session (for example after a network drop) without
-      // opening any private content. Audio stays muted until the user asks.
-      socket.emit('call:rejoin', callIdRef.current ? { callId: callIdRef.current } : {});
+      // opening any private content. If this side's internet dropped, notify
+      // the server so the peer enters mute mode until this side unmutes them.
+      const networkDropped = disconnectedByNetworkRef.current;
+      disconnectedByNetworkRef.current = false;
+      socket.emit('call:rejoin', {
+        ...(callIdRef.current ? { callId: callIdRef.current } : {}),
+        ...(networkDropped ? { networkDropped: true } : {})
+      });
       if (callIdRef.current) {
+        lastIceRestartAtRef.current = 0;
         if (pcRef.current?.connectionState !== 'connected') {
           setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
           // Nudge WebRTC once the signalling channel is back. The watchdog
           // keeps retrying this until media is genuinely connected.
           setTimeout(() => {
             if (callIdRef.current) attemptIceRestartRef.current();
-          }, 400);
+          }, 300);
         }
       }
-      // Re-read the Host-managed ceiling after every reconnect so a value that
-      // changed while this client was offline cannot leave a stale guard.
+      // Re-read the Host-managed ceiling and calling policy after every reconnect.
       void api<{ maxUploadMb: number; maxUploadBytes: number }>('/chat/upload-limit')
         .then((limit) => {
           if (
@@ -2011,21 +2332,24 @@ export function useDuoApp() {
           }
         })
         .catch(() => undefined);
+      void api<CallSettings>('/chat/call-settings')
+        .then((settings) => {
+          setCallSettings(settings);
+          callSettingsRef.current = settings;
+        })
+        .catch(() => undefined);
     });
 
-    socket.on('disconnect', () => {
-      // A dropped socket never ends an audio session. The server keeps an
-      // ACTIVE call alive, the client keeps retrying forever, and the server
-      // re-sends the authoritative mic/speaker state on rejoin.
+    socket.on('disconnect', (reason) => {
+      // A dropped socket never ends an audio/video session. The server keeps an
+      // ACTIVE call alive, the client keeps retrying forever in RECONNECTING
+      // wait mode, and the server restores exact state on rejoin.
       if (callIdRef.current) {
-        // If the P2P media path is still healthy, the call itself keeps
-        // running; only signalling needs to catch up on reconnect. If media is
-        // not connected, the unlimited watchdog takes over.
-        if (pcRef.current?.connectionState !== 'connected') {
+        if (reason !== 'io client disconnect') {
+          disconnectedByNetworkRef.current = true;
           setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
         }
-        // Hide private chat content on a real background/lock, but never mute
-        // the call or navigate away from a visible screen.
+        // Hide private chat content on a real background/lock, without ending the call.
         if (document.visibilityState === 'hidden') lockChatSession();
         return;
       }
@@ -2037,9 +2361,12 @@ export function useDuoApp() {
       }).catch(() => undefined);
     });
 
-    socket.on('connect_error', () =>
-      showError('Live connection unavailable. Check the API and network configuration.')
-    );
+    socket.on('connect_error', () => {
+      const now = Date.now();
+      if (callIdRef.current && now - lastConnectErrorAtRef.current < 15_000) return;
+      lastConnectErrorAtRef.current = now;
+      showError('Live connection unavailable. Check the API and network configuration.');
+    });
     socket.on('connect', () => {
       // Reconnect catch-up: merge anything created while the socket was down so
       // live chat never silently skips messages.
@@ -2364,25 +2691,44 @@ export function useDuoApp() {
 
     socket.on('game:activity', () => void loadNotifications().catch(() => undefined));
 
+    socket.on('call:settings', (settings: CallSettings) => {
+      if (!settings) return;
+      setCallSettings(settings);
+      callSettingsRef.current = settings;
+    });
+
     socket.on('call:incoming', (payload: IncomingCall) => {
+      const nextType: CallType = payload.callType === 'VIDEO' ? 'VIDEO' : 'AUDIO';
       callIdRef.current = payload.callId;
-      setIncomingCall(payload);
+      callTypeRef.current = nextType;
+      setCallType(nextType);
+      setIncomingCall({ ...payload, callType: nextType });
       setCallState('RINGING');
       void loadNotifications().catch(() => undefined);
     });
 
-    socket.on('call:created', async (payload: { callId: string; startedAt?: string }) => {
-      callIdRef.current = payload.callId;
-      setCallId(payload.callId);
-      lastOfferAtRef.current = 0;
-      const startedAt = payload.startedAt ? new Date(payload.startedAt).getTime() : Date.now();
-      setCallStartedAt(Number.isFinite(startedAt) ? startedAt : Date.now());
-      setCallState('CONNECTING');
-      await sendOffer(false);
-    });
+    socket.on(
+      'call:created',
+      async (payload: { callId: string; startedAt?: string; callType?: CallType }) => {
+        const nextType: CallType = payload.callType === 'VIDEO' ? 'VIDEO' : callTypeRef.current;
+        callIdRef.current = payload.callId;
+        setCallId(payload.callId);
+        callTypeRef.current = nextType;
+        setCallType(nextType);
+        lastOfferAtRef.current = 0;
+        const startedAt = payload.startedAt ? new Date(payload.startedAt).getTime() : Date.now();
+        setCallStartedAt(Number.isFinite(startedAt) ? startedAt : Date.now());
+        setCallState('CONNECTING');
+        await sendOffer(false);
+      }
+    );
 
-    socket.on('call:accepted', () => {
+    socket.on('call:accepted', (payload?: { callType?: CallType }) => {
       if (!callIdRef.current) return;
+      if (payload?.callType === 'VIDEO' || payload?.callType === 'AUDIO') {
+        callTypeRef.current = payload.callType;
+        setCallType(payload.callType);
+      }
       if (pcRef.current?.connectionState === 'connected') {
         setCallState('ACTIVE');
       } else {
@@ -2412,6 +2758,10 @@ export function useDuoApp() {
         callIdRef.current = payload.callId;
         setCallId(payload.callId);
       }
+      if (payload?.callType === 'VIDEO' || payload?.callType === 'AUDIO') {
+        callTypeRef.current = payload.callType;
+        setCallType(payload.callType);
+      }
       if (payload?.startedAt) {
         const startedAt = new Date(payload.startedAt).getTime();
         if (Number.isFinite(startedAt)) setCallStartedAt((current) => current ?? startedAt);
@@ -2419,8 +2769,8 @@ export function useDuoApp() {
       if (payload?.status === 'ACTIVE') {
         if (!pcRef.current || !localStreamRef.current) {
           // After a refresh the server still knows the call but this tab has no
-          // peer. Re-acquire the microphone and resume rather than showing a
-          // fake ACTIVE screen with no audio.
+          // peer. Re-acquire the microphone/camera and resume rather than showing a
+          // fake ACTIVE screen with no media.
           if (callIdRef.current) {
             setCallState('RECONNECTING');
             void resumeCall();
@@ -2437,21 +2787,27 @@ export function useDuoApp() {
       } else if (payload?.status === 'ENDED' || payload?.status === 'DECLINED') closeLocalCall();
     });
     /**
-     * Authoritative audio state for both participants. Applying it restores
-     * every mic/speaker choice after a reconnect or refresh, so nothing gets
-     * muted silently.
+     * Authoritative media state for both participants. Applying it restores
+     * every mic/speaker/video choice after a reconnect or refresh, so nothing
+     * loses its mode silently.
      */
     socket.on(
       'call:mic-state',
       (payload: {
+        callType?: CallType;
         participants?: Array<{
           userId: string;
           micOn: boolean;
           selfMuted: boolean;
           mutedByPeer: boolean;
           speakerOn: boolean;
+          videoOn?: boolean;
         }>;
       }) => {
+        if (payload?.callType === 'VIDEO' || payload?.callType === 'AUDIO') {
+          callTypeRef.current = payload.callType;
+          setCallType(payload.callType);
+        }
         const me = userRef.current?.id;
         if (!me || !payload?.participants) return;
         for (const entry of payload.participants) {
@@ -2464,10 +2820,18 @@ export function useDuoApp() {
             setMicMutedByPeer(Boolean(entry.mutedByPeer));
             callMutedRef.current = !entry.speakerOn;
             setCallMuted(!entry.speakerOn);
+            if (typeof entry.videoOn === 'boolean') {
+              localVideoOnRef.current = entry.videoOn;
+              setLocalVideoOn(entry.videoOn);
+              syncVideoTrackRef.current(entry.videoOn);
+            }
           } else {
             setRemoteMicOn(entry.micOn);
             setRemotePermissionOn(!entry.mutedByPeer);
             setRemoteSpeakerOn(entry.speakerOn);
+            if (typeof entry.videoOn === 'boolean') {
+              setRemoteVideoOn(entry.videoOn);
+            }
           }
         }
       }
@@ -2557,9 +2921,11 @@ export function useDuoApp() {
 
     const closeForPrivacy = (force = false) => {
       if (callRunning()) {
-        // Background call: keep the microphone and speaker exactly as they
-        // are. Muting here would silently kill the other side's audio.
+        // Background call: keep session running and enforce Host-managed
+        // leave-Chrome rules (e.g. Guest mic stays live if configured, while
+        // Host audio mutes for Guest according to guestMuteHostPolicy).
         hidePrivateContent();
+        applyLeaveChromePolicyRef.current();
         return;
       }
       const privateSurface =
@@ -2597,6 +2963,7 @@ export function useDuoApp() {
       // server's disconnect path, which preserves the call for rejoin.
       if (callRunning()) {
         hidePrivateContent();
+        applyLeaveChromePolicyRef.current();
         return;
       }
       closeForPrivacy(true);
@@ -2608,14 +2975,21 @@ export function useDuoApp() {
     };
     const onOnline = () => {
       if (!callIdRef.current) return;
-      socketRef.current?.emit('call:rejoin', { callId: callIdRef.current });
+      lastIceRestartAtRef.current = 0;
+      if (socketRef.current?.connected) {
+        const networkDropped = disconnectedByNetworkRef.current;
+        disconnectedByNetworkRef.current = false;
+        socketRef.current.emit('call:rejoin', {
+          callId: callIdRef.current,
+          ...(networkDropped ? { networkDropped: true } : {})
+        });
+      }
       void resumeSessionIfNeeded();
     };
     const onOffline = () => {
       if (!callIdRef.current) return;
-      if (pcRef.current?.connectionState !== 'connected') {
-        setCallState('RECONNECTING');
-      }
+      disconnectedByNetworkRef.current = true;
+      setCallState((current) => (current === 'IDLE' ? current : 'RECONNECTING'));
     };
 
     document.addEventListener('visibilitychange', onVisibility);
@@ -3096,6 +3470,15 @@ export function useDuoApp() {
     incomingCall,
     callState,
     callId,
+    callType,
+    callSettings,
+    localVideoOn,
+    remoteVideoOn,
+    cameraFacing,
+    localStreamRef,
+    remoteStreamRef,
+    localStreamVersion,
+    remoteStreamVersion,
     micOn,
     micMutedByPeer,
     remoteMicOn,
@@ -3139,6 +3522,8 @@ export function useDuoApp() {
     guestDone,
     closePrivateChat,
     toggleMic,
+    toggleVideo,
+    switchCamera,
     hideCall,
     returnToCall,
     callAction,

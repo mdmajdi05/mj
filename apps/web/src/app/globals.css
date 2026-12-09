@@ -2376,6 +2376,118 @@ button:disabled {
   gap: 0.4rem;
 }
 
+.call-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  padding: 0.55rem 0.75rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.call-mode-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.call-mode-btn.is-on {
+  border-color: rgba(192, 132, 252, 0.6);
+  background: rgba(168, 85, 247, 0.24);
+  color: #f5d0fe;
+}
+
+.call-video-stage {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0b0912;
+  aspect-ratio: 16 / 9;
+  max-height: 11.5rem;
+}
+
+.call-video-stage.is-expanded {
+  position: fixed;
+  inset: 0.75rem;
+  z-index: 80;
+  width: auto;
+  height: auto;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 18px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+}
+
+.call-video-remote-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.call-video-remote {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #0b0912;
+  transition: opacity 160ms ease;
+}
+
+.call-video-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.call-video-expand {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 1.85rem;
+  height: 1.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(12, 10, 18, 0.68);
+  color: #fff;
+}
+
+.call-video-local {
+  position: absolute;
+  right: 0.45rem;
+  bottom: 0.45rem;
+  z-index: 2;
+  width: 4.5rem;
+  height: 6rem;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #14101d;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+}
+
+.call-video-stage.is-expanded .call-video-local {
+  width: 7rem;
+  height: 9.5rem;
+}
+
+.call-video-local.is-mirrored {
+  transform: scaleX(-1);
+}
+
 .chat-head {
   display: flex;
   flex-shrink: 0;

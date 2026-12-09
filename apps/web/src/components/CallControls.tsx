@@ -1,8 +1,20 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Ticket, Volume2, VolumeX } from 'lucide-react';
+import {
+  Maximize2,
+  Mic,
+  MicOff,
+  Minimize2,
+  RefreshCw,
+  Ticket,
+  Video,
+  VideoOff,
+  Volume2,
+  VolumeX
+} from 'lucide-react';
 import { useDuo } from '@/hooks/useDuoApp';
+import type { CallType } from '@/lib/types';
 import { Button, Modal } from '@/components/ui';
 
 const otherName = (role?: string) => (role === 'HOST' ? 'User' : 'Host');
@@ -160,6 +172,7 @@ export function CallOrb() {
   const duo = useDuo();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [selectedMode, setSelectedMode] = useState<CallType>('AUDIO');
   const state = duo.callState;
   const inCall =
     state === 'ACTIVE' || state === 'CONNECTING' || state === 'RECONNECTING';
@@ -184,7 +197,10 @@ export function CallOrb() {
         aria-label="Offer"
         onClick={() => {
           if (inCall) setOptionsOpen(true);
-          else setConfirmOpen(true);
+          else {
+            setSelectedMode('AUDIO');
+            setConfirmOpen(true);
+          }
         }}
       >
         <span className="call-orb-ring" aria-hidden="true" />
@@ -199,13 +215,33 @@ export function CallOrb() {
         <p className="muted text-sm leading-6">
           This unlocks the private session for this conversation.
         </p>
+        <div className="mt-4 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Session mode">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selectedMode === 'AUDIO'}
+            className={`call-mode-btn ${selectedMode === 'AUDIO' ? 'is-on' : ''}`}
+            onClick={() => setSelectedMode('AUDIO')}
+          >
+            <Mic size={15} /> Audio
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selectedMode === 'VIDEO'}
+            className={`call-mode-btn ${selectedMode === 'VIDEO' ? 'is-on' : ''}`}
+            onClick={() => setSelectedMode('VIDEO')}
+          >
+            <Video size={15} /> Video
+          </button>
+        </div>
         <div className="mt-5 flex justify-end gap-2">
           <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
           <Button
             variant="primary"
             onClick={() => {
               setConfirmOpen(false);
-              void duo.callAction();
+              void duo.callAction(selectedMode);
             }}
           >
             Buy
@@ -240,6 +276,34 @@ export function CallOrb() {
                   : 'Start sending your voice'}
             </span>
           </button>
+
+          <button
+            type="button"
+            className={`call-option ${duo.localVideoOn ? 'is-on' : ''}`}
+            onClick={duo.toggleVideo}
+          >
+            <span className="call-option-label">
+              {duo.localVideoOn ? 'Turn camera off' : 'Turn camera on'}
+            </span>
+            <span className="call-option-hint">
+              {duo.localVideoOn
+                ? 'Stop sending your camera video'
+                : 'Share live video during this session'}
+            </span>
+          </button>
+
+          {duo.localVideoOn && (
+            <button
+              type="button"
+              className="call-option"
+              onClick={() => void duo.switchCamera()}
+            >
+              <span className="call-option-label">Switch camera</span>
+              <span className="call-option-hint">
+                Current: {duo.cameraFacing === 'user' ? 'Front' : 'Back'}
+              </span>
+            </button>
+          )}
 
           <div className="call-option">
             <span className="call-option-label">Speaker</span>
@@ -296,14 +360,88 @@ export function CallOrb() {
   );
 }
 
+function VideoStage({ expanded, onToggleExpand }: { expanded: boolean; onToggleExpand: () => void }) {
+  const duo = useDuo();
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const name = otherName(duo.user?.role);
+
+  useEffect(() => {
+    const el = remoteVideoRef.current;
+    if (!el) return;
+    const stream = duo.remoteStreamRef.current;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    if (stream) void el.play().catch(() => undefined);
+  }, [duo.remoteStreamRef, duo.remoteStreamVersion, duo.remoteVideoOn, expanded]);
+
+  useEffect(() => {
+    const el = localVideoRef.current;
+    if (!el) return;
+    const stream = duo.localStreamRef.current;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    if (stream) void el.play().catch(() => undefined);
+  }, [duo.localStreamRef, duo.localStreamVersion, duo.localVideoOn, expanded]);
+
+  const showRemoteVideo =
+    duo.remoteVideoOn && duo.remotePermissionOn && duo.callState !== 'RECONNECTING';
+
+  return (
+    <div className={`call-video-stage ${expanded ? 'is-expanded' : ''}`}>
+      <div className="call-video-remote-wrap">
+        <video
+          ref={remoteVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`call-video-remote ${showRemoteVideo ? '' : 'opacity-0'}`}
+        />
+        {!showRemoteVideo && (
+          <div className="call-video-placeholder">
+            <VideoOff size={18} />
+            <span>
+              {duo.callState === 'RECONNECTING'
+                ? 'Reconnecting video…'
+                : !duo.remotePermissionOn
+                  ? `${name} muted`
+                  : `${name} camera off`}
+            </span>
+          </div>
+        )}
+        <button
+          type="button"
+          className="call-video-expand"
+          onClick={onToggleExpand}
+          aria-label={expanded ? 'Minimize video' : 'Expand video'}
+          title={expanded ? 'Minimize video' : 'Expand video'}
+        >
+          {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        </button>
+      </div>
+
+      {duo.localVideoOn && (
+        <video
+          ref={localVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`call-video-local ${duo.cameraFacing === 'user' ? 'is-mirrored' : ''}`}
+        />
+      )}
+    </div>
+  );
+}
+
 /**
- * In-session panel with exactly three controls on both sides:
+ * In-session panel with controls on both sides:
  * 1. Mic — this side's own microphone.
- * 2. Speaker — output routing (Earpiece / Speaker / Bluetooth).
- * 3. Remote mic control — allow or disable the other participant's mic.
+ * 2. Camera — toggle & flip local video.
+ * 3. Speaker — output routing (Earpiece / Speaker / Bluetooth).
+ * 4. Remote mic control — allow or disable the other participant's mic.
  */
 export function CallPanel() {
   const duo = useDuo();
+  const [videoExpanded, setVideoExpanded] = useState(false);
+  const [videoCollapsed, setVideoCollapsed] = useState(false);
   const state = duo.callState;
   const active =
     state === 'ACTIVE' || state === 'CONNECTING' || state === 'RECONNECTING';
@@ -312,6 +450,8 @@ export function CallPanel() {
   const isHost = duo.user?.role === 'HOST';
   const name = otherName(duo.user?.role);
   const reconnectAttempt = duo.callReconnectAttempt;
+  const showVideoStage =
+    !videoCollapsed && (duo.callType === 'VIDEO' || duo.localVideoOn || duo.remoteVideoOn);
   const ownStatus = duo.micMutedByPeer ? `Disabled by ${name}` : duo.micOn ? 'Active' : 'Muted';
   const remoteStatus = !duo.remotePermissionOn
     ? 'Disabled by you'
@@ -321,16 +461,32 @@ export function CallPanel() {
 
   return (
     <div className="call-panel" role="group" aria-label="Session controls">
+      {showVideoStage && (
+        <VideoStage
+          expanded={videoExpanded}
+          onToggleExpand={() => setVideoExpanded((value) => !value)}
+        />
+      )}
+
       <div className="call-panel-status-row">
         <span>Your mic: {ownStatus}</span>
         <span>
           {name} mic: {remoteStatus}
         </span>
+        {(duo.callType === 'VIDEO' || duo.localVideoOn || duo.remoteVideoOn) && (
+          <button
+            type="button"
+            className="text-left text-[11px] font-medium text-purple-200 underline-offset-2 hover:underline"
+            onClick={() => setVideoCollapsed((value) => !value)}
+          >
+            {videoCollapsed ? 'Show video' : 'Hide video'}
+          </button>
+        )}
         {state === 'RECONNECTING' && (
           <span className="call-panel-status">
             {reconnectAttempt && reconnectAttempt > 0
-              ? `Reconnecting… (attempt ${reconnectAttempt})`
-              : 'Reconnecting…'}
+              ? `Reconnecting (waiting)… (${reconnectAttempt})`
+              : 'Reconnecting (waiting)…'}
           </span>
         )}
       </div>
@@ -350,6 +506,27 @@ export function CallPanel() {
           {duo.micOn ? <Mic size={14} /> : <MicOff size={14} />}
           {duo.micMutedByPeer ? 'Mic disabled' : duo.micOn ? 'Mute mic' : 'Unmute mic'}
         </button>
+
+        <button
+          type="button"
+          className={`call-panel-btn ${duo.localVideoOn ? 'is-on' : ''}`}
+          onClick={duo.toggleVideo}
+          title={duo.localVideoOn ? 'Turn camera off' : 'Turn camera on'}
+        >
+          {duo.localVideoOn ? <Video size={14} /> : <VideoOff size={14} />}
+          {duo.localVideoOn ? 'Cam on' : 'Cam off'}
+        </button>
+
+        {duo.localVideoOn && (
+          <button
+            type="button"
+            className="call-panel-btn"
+            onClick={() => void duo.switchCamera()}
+            title="Switch front/back camera"
+          >
+            <RefreshCw size={14} /> Flip
+          </button>
+        )}
 
         <SpeakerControl />
 
@@ -401,7 +578,11 @@ export function OngoingCallBar() {
       <span className="call-bar-dot" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-semibold">
-          {reconnecting ? 'Reconnecting…' : 'Audio call active'}
+          {reconnecting
+            ? 'Reconnecting… (waiting)'
+            : duo.callType === 'VIDEO'
+              ? 'Video call active'
+              : 'Audio call active'}
         </p>
       </div>
       <div className="incoming-actions">
@@ -442,7 +623,12 @@ export function IncomingCallBar() {
       <span className="call-bar-dot" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-semibold">{title}</p>
-        <p className="muted truncate text-[11px]">Pay to unlock this offer</p>
+        <p className="muted flex items-center gap-1 truncate text-[11px]">
+          {duo.incomingCall.callType === 'VIDEO' && <Video size={11} />}
+          {duo.incomingCall.callType === 'VIDEO'
+            ? 'Pay to unlock this video offer'
+            : 'Pay to unlock this offer'}
+        </p>
       </div>
       <div className="incoming-actions">
         <Button variant="danger" onClick={duo.declineIncoming}>

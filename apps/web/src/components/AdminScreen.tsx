@@ -40,7 +40,9 @@ import type {
   AdminConversation,
   AdminStats,
   CallRecord,
+  CallSettings,
   GameMessage,
+  GuestMuteHostPolicy,
   MediaSettingState,
   Message,
   Permission
@@ -115,6 +117,7 @@ type Tab =
   | 'deleted'
   | 'users'
   | 'features'
+  | 'calls'
   | 'media'
   | 'study'
   | 'game'
@@ -165,6 +168,13 @@ const tabs: TabMeta[] = [
     group: 'Settings',
     description: 'Control notification availability and per-account switches.',
     icon: <Bell size={16} />
+  },
+  {
+    id: 'calls',
+    label: 'Calling',
+    group: 'Settings',
+    description: 'Manage Host voice reception, Guest auto-mute rules, and active calls.',
+    icon: <Phone size={16} />
   },
   {
     id: 'media',
@@ -258,6 +268,7 @@ export function AdminScreen() {
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [notificationSettings, setNotificationSettings] =
     useState<NotificationFeatureState | null>(null);
+  const [callSettings, setCallSettings] = useState<CallSettings | null>(null);
   const [mediaSettings, setMediaSettings] = useState<MediaSettingState | null>(null);
   const [mediaLimitValue, setMediaLimitValue] = useState('');
   const [mediaLimitUnit, setMediaLimitUnit] = useState<'MB' | 'GB'>('MB');
@@ -318,6 +329,7 @@ export function AdminScreen() {
         promoResult,
         conversationsResult,
         notificationResult,
+        callSettingsResult,
         mediaResult,
         deletedUsersResult
       ] = await Promise.allSettled([
@@ -330,6 +342,7 @@ export function AdminScreen() {
         api<any>('/chat/admin/promo/status'),
         api<AdminConversation[]>('/chat/admin/conversations'),
         api<NotificationFeatureState>('/chat/admin/notification-settings'),
+        api<CallSettings>('/chat/admin/call-settings'),
         api<MediaSettingState>('/chat/admin/media-settings'),
         api<AdminDeletedUser[]>('/chat/admin/users/deleted')
       ]);
@@ -346,6 +359,7 @@ export function AdminScreen() {
         setActiveConversationId((current) => current || next[0]?.id || '');
       }
       if (notificationResult.status === 'fulfilled') setNotificationSettings(notificationResult.value);
+      if (callSettingsResult.status === 'fulfilled') setCallSettings(callSettingsResult.value);
       if (mediaResult.status === 'fulfilled') setMediaSettings(mediaResult.value);
       if (deletedUsersResult.status === 'fulfilled') setDeletedUsers(deletedUsersResult.value);
       setLoading(false);
@@ -757,6 +771,35 @@ export function AdminScreen() {
       );
     } catch (cause) {
       duo.setError(cause instanceof Error ? cause.message : 'Notification setting could not be saved');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function saveCallSettings(patch: Partial<CallSettings>) {
+    setBusy('call-settings');
+    try {
+      const state = await api<CallSettings>('/chat/admin/call-settings', {
+        method: 'POST',
+        body: JSON.stringify(patch)
+      });
+      setCallSettings(state);
+      duo.setNotice('Calling settings updated.');
+    } catch (cause) {
+      duo.setError(cause instanceof Error ? cause.message : 'Call settings could not be saved');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function endAdminCall(callId: string) {
+    setBusy(`end-call-${callId}`);
+    try {
+      await api(`/chat/admin/calls/${callId}/end`, { method: 'POST' });
+      await refresh(search);
+      duo.setNotice('Call ended.');
+    } catch (cause) {
+      duo.setError(cause instanceof Error ? cause.message : 'Could not end call');
     } finally {
       setBusy('');
     }
@@ -2473,6 +2516,167 @@ export function AdminScreen() {
               )}
               </div>
               </CollapsibleSection>
+            </div>
+          </Panel>
+        </div>
+      )}
+
+      {tab === 'calls' && (
+        <div className="grid gap-4">
+          <Panel className="p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="eyebrow">Host audio reception</p>
+                <h3 className="mt-1 text-lg font-semibold">Always receive Guest voice</h3>
+                <p className="muted mt-1 max-w-2xl text-sm leading-6">
+                  When enabled, the Host continues receiving the Guest&apos;s voice whether the
+                  Guest is inside Chat, outside Chat, or outside Chrome. Leaving Chat or hiding
+                  Chrome will not mute the Guest&apos;s mic.
+                </p>
+              </div>
+              <Badge tone={(callSettings?.hostAlwaysHearsGuest ?? true) ? 'good' : 'neutral'}>
+                {(callSettings?.hostAlwaysHearsGuest ?? true) ? 'Always ON' : 'Follows screen'}
+              </Badge>
+            </div>
+
+            <div className="mt-4">
+              <Toggle
+                label="Host always hears Guest"
+                description="Keep Guest's voice streaming to Host across Chat, other screens, and outside Chrome."
+                checked={callSettings?.hostAlwaysHearsGuest ?? true}
+                onChange={() =>
+                  void saveCallSettings({
+                    hostAlwaysHearsGuest: !(callSettings?.hostAlwaysHearsGuest ?? true)
+                  })
+                }
+              />
+            </div>
+          </Panel>
+
+          <Panel className="p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="eyebrow">Guest auto-mute rule</p>
+                <h3 className="mt-1 text-lg font-semibold">When Guest stops hearing Host</h3>
+                <p className="muted mt-1 max-w-2xl text-sm leading-6">
+                  Choose when Host&apos;s voice is automatically muted on the Guest&apos;s side.
+                  Once muted, Guest can unmute Host manually when ready.
+                </p>
+              </div>
+              <Badge tone="accent">
+                {(callSettings?.guestMuteHostPolicy ?? 'ON_LEAVE_CHAT') === 'ON_LEAVE_CHAT'
+                  ? 'Leave Chat'
+                  : callSettings?.guestMuteHostPolicy === 'ON_LEAVE_CHROME'
+                    ? 'Leave Chrome'
+                    : 'Never mute'}
+              </Badge>
+            </div>
+
+            <div className="mt-4 grid gap-2.5">
+              {(
+                [
+                  {
+                    value: 'ON_LEAVE_CHAT' as GuestMuteHostPolicy,
+                    title: 'Mute Host when Guest leaves Chat',
+                    description:
+                      'As soon as Guest exits Chat (to Study, Home, Games, or leaves Chrome), Host is muted so Guest stops hearing Host.'
+                  },
+                  {
+                    value: 'ON_LEAVE_CHROME' as GuestMuteHostPolicy,
+                    title: 'Mute Host only when Guest leaves Chrome',
+                    description:
+                      'Guest continues hearing Host anywhere inside the app (Chat, Study, Home, Games). Host is muted only when Guest switches out of Chrome or locks the screen.'
+                  },
+                  {
+                    value: 'NEVER' as GuestMuteHostPolicy,
+                    title: 'Never auto-mute',
+                    description:
+                      'Guest keeps hearing Host everywhere — inside Chat, outside Chat, and outside Chrome. Host is never muted automatically.'
+                  }
+                ] as const
+              ).map((option) => {
+                const selected =
+                  (callSettings?.guestMuteHostPolicy ?? 'ON_LEAVE_CHAT') === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    disabled={busy === 'call-settings'}
+                    onClick={() => void saveCallSettings({ guestMuteHostPolicy: option.value })}
+                    className={`rounded-xl border p-3.5 text-left transition ${
+                      selected
+                        ? 'border-purple-400/60 bg-purple-500/15'
+                        : 'border-white/10 bg-black/15 hover:bg-white/5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold">{option.title}</p>
+                      <Badge tone={selected ? 'good' : 'neutral'}>
+                        {selected ? 'Active' : 'Select'}
+                      </Badge>
+                    </div>
+                    <p className="muted mt-1 text-xs leading-5">{option.description}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {callSettings?.updatedAt && (
+              <p className="muted mt-3 text-xs">
+                Last updated {formatDateTime(callSettings.updatedAt)}
+              </p>
+            )}
+          </Panel>
+
+          <Panel className="p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="eyebrow">Active & recent calls</p>
+                <h3 className="mt-1 text-lg font-semibold">Live session control</h3>
+                <p className="muted mt-1 text-sm leading-6">
+                  Active calls stay in reconnecting wait mode during network drops and only end when
+                  the Host ends them.
+                </p>
+              </div>
+              <Badge tone={statsData?.activeCalls ? 'warn' : 'neutral'}>
+                {statsData?.activeCalls ?? 0} active
+              </Badge>
+            </div>
+            <div className="mt-4 max-h-80 space-y-2 overflow-auto">
+              {activity?.calls.map((call) => {
+                const isLive = call.status === 'ACTIVE' || call.status === 'RINGING';
+                return (
+                  <div
+                    key={call.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/5 bg-black/15 p-3"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge tone={call.callType === 'VIDEO' ? 'accent' : 'neutral'}>
+                          {call.callType === 'VIDEO' ? 'Video' : 'Audio'}
+                        </Badge>
+                        <Badge tone={isLive ? 'good' : 'neutral'}>
+                          {eventLabel(call.status)}
+                        </Badge>
+                        <span className="muted text-[11px]">{formatDateTime(call.startedAt)}</span>
+                      </div>
+                      <p className="muted mt-1 text-[11px]">
+                        {call.participants.map((participant) => participant.user?.username).join(' · ')}
+                      </p>
+                    </div>
+                    {isLive && (
+                      <Button
+                        variant="danger"
+                        disabled={busy === `end-call-${call.id}`}
+                        onClick={() => void endAdminCall(call.id)}
+                      >
+                        End call
+                      </Button>
+                    )}
+                  </div>
+                );
+              })}
+              {!activity?.calls.length && <p className="muted text-sm">No calls recorded yet.</p>}
             </div>
           </Panel>
         </div>

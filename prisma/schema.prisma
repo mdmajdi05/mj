@@ -253,23 +253,39 @@ model Permission {
 }
 model Call {
   id           String            @id @default(cuid())
+  callType     String            @default("AUDIO")
   status       CallStatus        @default(RINGING)
   startedAt    DateTime          @default(now())
   endedAt      DateTime?
   participants CallParticipant[]
 }
 model CallParticipant {
-  id           String    @id @default(cuid())
-  callId       String
-  call         Call      @relation(fields: [callId], references: [id], onDelete: Cascade)
-  userId       String
-  user         User      @relation(fields: [userId], references: [id])
-  joinedAt     DateTime?
-  leftAt       DateTime?
-  selfMuted    Boolean   @default(false)
-  mutedByPeer  Boolean   @default(false)
-  speakerOn    Boolean   @default(true)
+  id              String    @id @default(cuid())
+  callId          String
+  call            Call      @relation(fields: [callId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User      @relation(fields: [userId], references: [id])
+  joinedAt        DateTime?
+  leftAt          DateTime?
+  selfMuted       Boolean   @default(false)
+  mutedByPeer     Boolean   @default(false)
+  speakerOn       Boolean   @default(true)
+  videoOn         Boolean   @default(false)
+  pendingPeerMute Boolean   @default(false)
   @@unique([callId, userId])
+}
+
+/// Singleton row holding Host-managed advanced calling behavior.
+model CallSetting {
+  id                   String   @id @default("global")
+  /// When true, Host always receives Guest's voice regardless of whether
+  /// Guest is inside Chat, outside Chat, or outside Chrome.
+  hostAlwaysHearsGuest Boolean  @default(true)
+  /// Controls when Guest automatically mutes Host:
+  /// "ON_LEAVE_CHAT" | "ON_LEAVE_CHROME" | "NEVER"
+  guestMuteHostPolicy  String   @default("ON_LEAVE_CHAT")
+  updatedBy            String?
+  updatedAt            DateTime @updatedAt
 }
 model ArchivedConversation {
   id             String   @id @default(cuid())

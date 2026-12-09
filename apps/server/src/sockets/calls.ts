@@ -1,4 +1,4 @@
-﻿import type { Server, Socket } from 'socket.io';
+import type { Server, Socket } from 'socket.io';
 import { CallStatus, Role } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { writeAudit } from '../lib/audit';
@@ -76,16 +76,16 @@ function scheduleRingingGrace(callId: string, userId: string) {
 }
 
 /**
- * Safety net: retires calls where both participants have been gone for a full
- * day. A single participant reconnecting (or staying connected) never triggers
- * this, so an active call can keep retrying for as long as needed.
+ * Safety net: retires ringing calls where both participants have been gone for a
+ * full day. Active calls are NEVER auto-retired so an active session survives
+ * arbitrarily long internet outages until the Host explicitly ends it.
  */
 async function sweepStaleCalls() {
   const now = Date.now();
   const bothLeftBefore = new Date(now - BOTH_LEFT_RETIRE_MS);
   const stale = await prisma.call.findMany({
     where: {
-      status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+      status: CallStatus.RINGING,
       participants: { every: { leftAt: { lt: bothLeftBefore } } }
     },
     include: { participants: true }
@@ -96,7 +96,7 @@ async function sweepStaleCalls() {
     const retired = await prisma.call.updateMany({
       where: {
         id: call.id,
-        status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+        status: CallStatus.RINGING,
         participants: { every: { leftAt: { lt: bothLeftBefore } } }
       },
       data: { status: CallStatus.ENDED, endedAt: new Date() }
@@ -142,13 +142,17 @@ export async function endCallsForDisconnect(userId: string, username: string) {
 
   for (const call of calls) {
     const participant = call.participants.find((entry) => entry.userId === userId);
-    // Keep the original leftAt on repeated disconnects so the stale-call
-    // watchdog can still retire a session nobody is returning to.
+    // Keep the original leftAt on repeated disconnects. For ACTIVE calls we also
+    // mark `pendingPeerMute` so when this participant's internet returns they
+    // reconnect in mute mode (peer muted for them) and unmute manually.
     const wasPresent = !participant?.leftAt;
-    if (wasPresent) {
+    if (wasPresent || (call.status === CallStatus.ACTIVE && !participant?.pendingPeerMute)) {
       await prisma.callParticipant.updateMany({
         where: { callId: call.id, userId },
-        data: { leftAt: new Date() }
+        data: {
+          ...(wasPresent ? { leftAt: new Date() } : {}),
+          ...(call.status === CallStatus.ACTIVE ? { pendingPeerMute: true } : {})
+        }
       });
     }
 
@@ -217,12 +221,14 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
    */
   const micStatePayload = (call: NonNullable<Awaited<ReturnType<typeof callFor>>>) => ({
     callId: call.id,
+    callType: call.callType === 'VIDEO' ? 'VIDEO' : 'AUDIO',
     participants: call.participants.map((participant) => ({
       userId: participant.userId,
       micOn: !participant.selfMuted && !participant.mutedByPeer,
       selfMuted: participant.selfMuted,
       mutedByPeer: participant.mutedByPeer,
-      speakerOn: participant.speakerOn
+      speakerOn: participant.speakerOn,
+      videoOn: participant.videoOn
     }))
   });
 
@@ -235,7 +241,8 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     }
   };
 
-  socket.on('call:invite', async () => {
+  socket.on('call:invite', async (payload?: { callType?: string }) => {
+    const callType = payload?.callType === 'VIDEO' ? 'VIDEO' : 'AUDIO';
     const other = await otherUser();
     if (!other) {
       emitError('The second account is not configured.');
@@ -250,8 +257,10 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
       include: { participants: true }
     });
     if (existing) {
-      const abandoned = existing.participants.every((participant) => participant.leftAt);
-      if (!abandoned) {
+      const abandonedRinging =
+        existing.status === CallStatus.RINGING &&
+        existing.participants.every((participant) => participant.leftAt);
+      if (!abandonedRinging) {
         emitError(
           existing.participants.some((participant) => participant.userId === other.id)
             ? 'The other participant is already in a call.'
@@ -259,7 +268,7 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
         );
         return;
       }
-      // Nobody is connected to it any more; retire the stale session.
+      // Nobody is connected to this stale ringing invite any more; retire it.
       await prisma.call.update({
         where: { id: existing.id },
         data: { status: CallStatus.ENDED, endedAt: new Date() }
@@ -276,19 +285,23 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     const guestPref = user.role === Role.GUEST ? minePref : otherPref;
     const hostMicDenied = !(guestPref?.defaultPeerMicOn ?? false);
     const guestMicDenied = !(hostPref?.defaultPeerMicOn ?? true);
+    const initialVideo = callType === 'VIDEO';
 
     const call = await prisma.call.create({
       data: {
+        callType,
         status: CallStatus.RINGING,
         participants: {
           create: [
             {
               userId: user.id,
-              mutedByPeer: user.role === Role.HOST ? hostMicDenied : guestMicDenied
+              mutedByPeer: user.role === Role.HOST ? hostMicDenied : guestMicDenied,
+              videoOn: initialVideo
             },
             {
               userId: other.id,
-              mutedByPeer: other.role === Role.HOST ? hostMicDenied : guestMicDenied
+              mutedByPeer: other.role === Role.HOST ? hostMicDenied : guestMicDenied,
+              videoOn: initialVideo
             }
           ]
         }
@@ -299,15 +312,16 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
       userId: other.id,
       actorId: user.id,
       eventType: 'CALL_INCOMING',
-      payload: { callId: call.id },
+      payload: { callId: call.id, callType },
       push: true
     });
     emitToUser(other.id, 'call:incoming', {
       callId: call.id,
       from: user.username,
-      createdAt: call.startedAt
+      createdAt: call.startedAt,
+      callType
     });
-    socket.emit('call:created', { callId: call.id, startedAt: call.startedAt });
+    socket.emit('call:created', { callId: call.id, startedAt: call.startedAt, callType });
 
     const timer = setTimeout(async () => {
       const current = await prisma.call.findUnique({ where: { id: call.id } });
@@ -340,11 +354,16 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     });
     clearRingingGrace(call.id, user.id);
     for (const participant of call.participants) {
-      emitToUser(participant.userId, 'call:accepted', { callId: call.id, startedAt: call.startedAt });
+      emitToUser(participant.userId, 'call:accepted', {
+        callId: call.id,
+        startedAt: call.startedAt,
+        callType: call.callType
+      });
       emitToUser(participant.userId, 'call:status', {
         callId: call.id,
         status: 'ACTIVE',
-        startedAt: call.startedAt
+        startedAt: call.startedAt,
+        callType: call.callType
       });
     }
     await broadcastMicState(call.id);
@@ -430,16 +449,18 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     socket.emit('call:status', {
       callId: call.id,
       status: call.status,
-      startedAt: call.startedAt
+      startedAt: call.startedAt,
+      callType: call.callType
     });
   });
 
   /**
    * Resumes an existing session after a socket reconnect, refresh, page hide or
-   * network handover. Idempotent: repeated callers do not re-notify the peer or
-   * rewrite join state unless this participant was actually away.
+   * network handover. If this participant disconnected due to internet loss,
+   * the peer is placed in mute mode on this side so the reconnecting user
+   * explicitly unmutes them when ready.
    */
-  socket.on('call:rejoin', async (payload: { callId?: string }) => {
+  socket.on('call:rejoin', async (payload: { callId?: string; networkDropped?: boolean }) => {
     const call = payload?.callId
       ? await callFor(payload.callId)
       : await prisma.call.findFirst({
@@ -471,26 +492,38 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
     }
 
     const me = call.participants.find((participant) => participant.userId === user.id);
+    const target = call.participants.find((participant) => participant.userId !== user.id);
     const wasAbsent = Boolean(me?.leftAt);
-    const shouldJoin = wasAbsent || !me?.joinedAt;
+    const shouldJoin = wasAbsent || !me?.joinedAt || Boolean(me?.pendingPeerMute);
+    const shouldMutePeer =
+      call.status === CallStatus.ACTIVE &&
+      Boolean(me?.pendingPeerMute || payload?.networkDropped);
+
     if (shouldJoin) {
       await prisma.callParticipant.updateMany({
         where: { callId: call.id, userId: user.id },
-        data: { joinedAt: new Date(), leftAt: null }
+        data: { joinedAt: new Date(), leftAt: null, pendingPeerMute: false }
       });
       clearRingingGrace(call.id, user.id);
+    }
+
+    if (shouldMutePeer && target) {
+      await prisma.callParticipant.update({
+        where: { callId_userId: { callId: call.id, userId: target.userId } },
+        data: { mutedByPeer: true }
+      });
     }
 
     socket.emit('call:status', {
       callId: call.id,
       status: call.status,
-      startedAt: call.startedAt
+      startedAt: call.startedAt,
+      callType: call.callType
     });
 
     // Only a participant who was actually away needs a peer notification. The
     // reconnect loop emits rejoin repeatedly, so this stays idempotent.
-    if (shouldJoin) {
-      const target = call.participants.find((participant) => participant.userId !== user.id);
+    if (wasAbsent || !me?.joinedAt) {
       if (target) {
         emitToUser(target.userId, 'call:peer-rejoined', {
           callId: call.id,
@@ -499,8 +532,25 @@ export function registerCallSocketHandlers(_io: Server, socket: Socket) {
         });
       }
     }
-    // Restore every mute/speaker choice so a refresh never silently mutes a
-    // microphone or a speaker.
+    // Restore every mute/speaker/video choice so reconnect checks exact mode.
+    await broadcastMicState(call.id);
+  });
+
+  /** Toggles this participant's camera track state and upgrades callType if needed. */
+  socket.on('call:video-status', async (payload: { callId?: string; enabled?: boolean }) => {
+    const call = await callFor(payload?.callId);
+    if (!call || !isParticipant(call)) return;
+    const enabled = Boolean(payload?.enabled);
+    await prisma.callParticipant.update({
+      where: { callId_userId: { callId: call.id, userId: user.id } },
+      data: { videoOn: enabled }
+    });
+    if (enabled && call.callType !== 'VIDEO') {
+      await prisma.call.update({
+        where: { id: call.id },
+        data: { callType: 'VIDEO' }
+      });
+    }
     await broadcastMicState(call.id);
   });
 

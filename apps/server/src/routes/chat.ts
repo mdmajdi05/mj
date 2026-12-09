@@ -39,6 +39,7 @@ import {
   setNotificationCopies
 } from '../services/notificationSettings';
 import { getMediaSetting, setMediaUploadLimit } from '../services/mediaSettings';
+import { getCallSettings, updateCallSettings } from '../services/callSettings';
 import {
   mediaPath,
   parseMediaRange,
@@ -203,7 +204,7 @@ async function notifyPreferenceChange(userId: string, activitySharing: boolean |
 chatRouter.get(
   '/summary',
   asyncHandler(async (req: AuthRequest, res) => {
-    const [summary, activeCall, contacts] = await Promise.all([
+    const [summary, activeCall, contacts, callSettings] = await Promise.all([
       getConversationSummary(req.user!.id),
       prisma.call.findFirst({
         where: {
@@ -213,11 +214,13 @@ chatRouter.get(
         orderBy: { startedAt: 'desc' },
         include: { participants: { include: { user: { select: { username: true } } } } }
       }),
-      contactsFor(req.user!.id, onlineUserIds())
+      contactsFor(req.user!.id, onlineUserIds()),
+      getCallSettings()
     ]);
     res.json({
       ...summary,
       activeCall,
+      callSettings,
       onlineUserIds: onlineUserIds(),
       contacts,
       chatUnlocked: req.user!.chatUnlocked
@@ -2707,6 +2710,57 @@ chatRouter.post(
     });
 
     res.json({ ok: true, copy, delivery });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* Admin: advanced calling behavior                                    */
+/* ------------------------------------------------------------------ */
+
+chatRouter.get(
+  '/call-settings',
+  asyncHandler(async (_req, res) => {
+    res.json(await getCallSettings());
+  })
+);
+
+chatRouter.get(
+  '/admin/call-settings',
+  requireHost,
+  asyncHandler(async (_req, res) => {
+    res.json(await getCallSettings());
+  })
+);
+
+chatRouter.post(
+  '/admin/call-settings',
+  requireHost,
+  asyncHandler(async (req: AuthRequest, res) => {
+    const parsed = z
+      .object({
+        hostAlwaysHearsGuest: z.boolean().optional(),
+        guestMuteHostPolicy: z.enum(['ON_LEAVE_CHAT', 'ON_LEAVE_CHROME', 'NEVER']).optional()
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) throw new HttpError(400, 'Invalid call settings');
+
+    const state = await updateCallSettings({
+      hostAlwaysHearsGuest: parsed.data.hostAlwaysHearsGuest,
+      guestMuteHostPolicy: parsed.data.guestMuteHostPolicy,
+      updatedBy: req.user!.id
+    });
+
+    await audit(req.user!.id, 'UPDATE_CALL_SETTINGS', undefined, {
+      hostAlwaysHearsGuest: state.hostAlwaysHearsGuest,
+      guestMuteHostPolicy: state.guestMuteHostPolicy
+    });
+
+    const recipients = await prisma.user.findMany({ select: { id: true } });
+    for (const recipient of recipients) {
+      emitToUser(recipient.id, 'call:settings', state);
+    }
+
+    res.json(state);
   })
 );
 
